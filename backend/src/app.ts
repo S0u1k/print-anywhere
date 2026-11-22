@@ -7,6 +7,8 @@ import pairingRoutes from './routes/pairingRoutes.js';
 import deviceRoutes from './routes/deviceRoutes.js';
 import printerRoutes from './routes/printerRoutes.js';
 import jobRoutes from './routes/jobRoutes.js';
+import stationRoutes from './routes/stationRoutes.js';
+import orderRoutes from './routes/orderRoutes.js';
 import { initializeFirebaseAdmin } from './services/firebaseAdmin.js';
 
 dotenv.config();
@@ -77,5 +79,7 @@ app.use('/api/pairing', pairingRoutes);
 app.use('/api/devices', deviceRoutes);
 app.use('/api/printers', printerRoutes);
 app.use('/api/jobs', jobRoutes);
+app.use('/api/stations', stationRoutes);
+app.use('/api', orderRoutes);
 
 export default app;

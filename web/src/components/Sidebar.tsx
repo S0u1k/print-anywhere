@@ -42,6 +42,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const navItems = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'print', label: 'Print Documents', icon: UploadCloud },
+    { id: 'station', label: 'Printer Station (QR)', icon: QrCode },
     { id: 'status', label: 'Printer Management', icon: Activity },
     { id: 'devices', label: 'Device Management', icon: Smartphone },
     { id: 'queue', label: 'Print Queue', icon: ListOrdered, badge: queueCount > 0 ? queueCount : undefined },

@@ -10,6 +10,11 @@ import {
   PrintJob,
   PrintJobEvent,
   FileMetadata,
+  PrinterStation,
+  PrintOrder,
+  OrderAuditEvent,
+  OrderPrintStatus,
+  OrderPaymentStatus,
 } from '../types/index.js';
 import { normalizePairingCode } from '../utils/auth.js';
 import {
@@ -28,6 +33,9 @@ interface DatabaseData {
   printJobs: PrintJob[];
   printJobEvents: PrintJobEvent[];
   fileMetadata: FileMetadata[];
+  stations: PrinterStation[];
+  orders: PrintOrder[];
+  orderAuditEvents: OrderAuditEvent[];
 }
 
 export class DataStore {
@@ -49,6 +57,9 @@ export class DataStore {
       printJobs: [],
       printJobEvents: [],
       fileMetadata: [],
+      stations: [],
+      orders: [],
+      orderAuditEvents: [],
     };
     this.load();
   }
@@ -75,6 +86,9 @@ export class DataStore {
           printJobs: parsed.printJobs || [],
           printJobEvents: parsed.printJobEvents || [],
           fileMetadata: parsed.fileMetadata || [],
+          stations: parsed.stations || [],
+          orders: parsed.orders || [],
+          orderAuditEvents: parsed.orderAuditEvents || [],
         };
       }
     } catch (e) {
@@ -528,6 +542,217 @@ export class DataStore {
     });
     this.persist();
     return cleaned;
+  }
+
+  // ==========================================
+  // PRINTER STATION OPERATIONS
+  // ==========================================
+
+  public createStation(station: PrinterStation): PrinterStation {
+    this.data.stations.push(station);
+    this.persist();
+    return station;
+  }
+
+  public findStationById(id: string): PrinterStation | undefined {
+    return this.data.stations.find((s) => s.id === id);
+  }
+
+  public findStationBySlug(slug: string): PrinterStation | undefined {
+    const clean = slug.toLowerCase().trim();
+    return this.data.stations.find((s) => s.slug.toLowerCase().trim() === clean);
+  }
+
+  public findStationsByScope(scopeId: string): PrinterStation[] {
+    return this.data.stations.filter(
+      (s) => s.workspaceId === scopeId || s.ownerId === scopeId
+    );
+  }
+
+  public upsertStation(station: PrinterStation): PrinterStation {
+    const idx = this.data.stations.findIndex((s) => s.id === station.id);
+    if (idx >= 0) {
+      this.data.stations[idx] = { ...this.data.stations[idx], ...station, updatedAt: Date.now() };
+    } else {
+      this.data.stations.push(station);
+    }
+    this.persist();
+    return this.findStationById(station.id)!;
+  }
+
+  public updateStation(id: string, updates: Partial<PrinterStation>): PrinterStation | undefined {
+    const s = this.findStationById(id);
+    if (!s) return undefined;
+    Object.assign(s, updates, { updatedAt: Date.now() });
+    this.persist();
+    return s;
+  }
+
+  public deleteStation(id: string): boolean {
+    const initialLen = this.data.stations.length;
+    this.data.stations = this.data.stations.filter((s) => s.id !== id);
+    if (this.data.stations.length !== initialLen) {
+      this.persist();
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Ensures that a workspace/user scope has at least one configured printer station.
+   */
+  public ensureDefaultStationForScope(scopeId: string, defaultPrinterId?: string): PrinterStation {
+    const existing = this.findStationsByScope(scopeId);
+    if (existing.length > 0) {
+      if (defaultPrinterId && !existing[0].defaultPrinterId) {
+        existing[0].defaultPrinterId = defaultPrinterId;
+        this.persist();
+      }
+      return existing[0];
+    }
+
+    const shortScope = scopeId.replace(/[^a-zA-Z0-9]/g, '').slice(-6).toLowerCase() || 'hub';
+    const slug = `station-${shortScope}`;
+    const newStation: PrinterStation = {
+      id: `stn-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`,
+      workspaceId: scopeId,
+      ownerId: scopeId,
+      name: 'PocketPrint Station',
+      slug,
+      stationQrToken: `qr_stn_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
+      description: 'Official PocketPrint Bridge QR Self-Service Print Station',
+      location: 'Front Counter',
+      defaultPrinterId: defaultPrinterId || undefined,
+      isActive: true,
+      pricing: {
+        blackWhitePerPagePaise: 200, // ₹2.00 per B&W page
+        colorPerPagePaise: 1000,      // ₹10.00 per Color page
+        duplexPerPagePaise: 150,     // ₹1.50 per duplex sheet side
+        minOrderAmountPaise: 200,    // ₹2.00 minimum
+        currency: 'INR',
+        enablePayAtCounter: true,
+        enableOnlinePayment: false,
+      },
+      retentionHours: 24,
+      supportedFormats: ['PDF', 'JPG', 'JPEG', 'PNG'],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    return this.createStation(newStation);
+  }
+
+  // ==========================================
+  // CUSTOMER ORDER OPERATIONS
+  // ==========================================
+
+  public createOrder(order: PrintOrder): PrintOrder {
+    this.data.orders.push(order);
+    this.addOrderAuditEvent(
+      order.id,
+      'ORDER_RECEIVED',
+      'CUSTOMER',
+      `Order ${order.orderNumber} created with ${order.totalDocuments} document(s)`
+    );
+    this.persist();
+    return order;
+  }
+
+  public findOrderById(id: string): PrintOrder | undefined {
+    return this.data.orders.find((o) => o.id === id);
+  }
+
+  public findOrderByNumber(orderNumber: string): PrintOrder | undefined {
+    const clean = orderNumber.toUpperCase().trim();
+    return this.data.orders.find((o) => o.orderNumber.toUpperCase().trim() === clean);
+  }
+
+  public findOrderByToken(customerToken: string): PrintOrder | undefined {
+    return this.data.orders.find((o) => o.customerToken === customerToken);
+  }
+
+  public findOrdersByStationId(stationId: string): PrintOrder[] {
+    return this.data.orders
+      .filter((o) => o.stationId === stationId)
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  public findOrdersByScope(scopeId: string): PrintOrder[] {
+    return this.data.orders
+      .filter((o) => o.workspaceId === scopeId)
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  public updateOrderStatus(
+    orderId: string,
+    status: OrderPrintStatus,
+    actor: 'CUSTOMER' | 'OPERATOR' | 'GATEWAY' | 'SYSTEM' = 'SYSTEM',
+    message?: string
+  ): PrintOrder | undefined {
+    const order = this.findOrderById(orderId);
+    if (!order) return undefined;
+    order.printStatus = status;
+    order.updatedAt = Date.now();
+    if (status === 'COMPLETED') {
+      order.completedAt = Date.now();
+    }
+    this.addOrderAuditEvent(
+      orderId,
+      status,
+      actor,
+      message || `Order status updated to ${status}`
+    );
+    this.persist();
+    return order;
+  }
+
+  public updateOrderPayment(
+    orderId: string,
+    paymentStatus: OrderPaymentStatus,
+    actor: 'CUSTOMER' | 'OPERATOR' | 'GATEWAY' | 'SYSTEM' = 'SYSTEM',
+    message?: string
+  ): PrintOrder | undefined {
+    const order = this.findOrderById(orderId);
+    if (!order) return undefined;
+    order.paymentStatus = paymentStatus;
+    order.updatedAt = Date.now();
+    if (paymentStatus === 'PAID_COUNTER' || paymentStatus === 'PAID_ONLINE') {
+      if (order.printStatus === 'WAITING_FOR_PAYMENT') {
+        order.printStatus = 'QUEUED';
+      }
+    }
+    this.addOrderAuditEvent(
+      orderId,
+      order.printStatus,
+      actor,
+      message || `Payment status changed to ${paymentStatus}`
+    );
+    this.persist();
+    return order;
+  }
+
+  public addOrderAuditEvent(
+    orderId: string,
+    status: OrderPrintStatus,
+    actor: 'CUSTOMER' | 'OPERATOR' | 'GATEWAY' | 'SYSTEM',
+    message: string
+  ): OrderAuditEvent {
+    const event: OrderAuditEvent = {
+      id: `aud-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`,
+      orderId,
+      status,
+      actor,
+      message,
+      timestamp: Date.now(),
+    };
+    this.data.orderAuditEvents.push(event);
+    return event;
+  }
+
+  public getOrderAuditEvents(orderId: string): OrderAuditEvent[] {
+    return this.data.orderAuditEvents
+      .filter((e) => e.orderId === orderId)
+      .sort((a, b) => a.timestamp - b.timestamp);
   }
 }
 

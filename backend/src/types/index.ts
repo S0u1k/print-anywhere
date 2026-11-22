@@ -213,3 +213,121 @@ export interface DeviceTokenPayload {
   gatewayType?: GatewayType;
   deviceRole?: DeviceRole;
 }
+
+// ==========================================
+// PRINTER STATION & CUSTOMER ORDER SYSTEM
+// ==========================================
+
+export interface StationPricing {
+  blackWhitePerPagePaise: number; // e.g. 200 = ₹2.00
+  colorPerPagePaise: number;      // e.g. 1000 = ₹10.00
+  duplexPerPagePaise?: number;     // e.g. 150 = ₹1.50 per side
+  a3SurchargePaise?: number;       // e.g. 500 = ₹5.00
+  minOrderAmountPaise: number;     // e.g. 500 = ₹5.00
+  currency: string;                // 'INR', 'USD', etc. (default 'INR')
+  enablePayAtCounter: boolean;
+  enableOnlinePayment: boolean;
+}
+
+export interface PrinterStation {
+  id: string;                      // station-xxxx
+  workspaceId: string;             // owner workspace
+  ownerId?: string;                // user or guest workspace id
+  name: string;                    // e.g. "Campus Library Print Hub"
+  slug: string;                    // unique human-friendly URL slug (e.g. "campus-hub-1")
+  stationQrToken: string;          // persistent verification token for station QR
+  description?: string;
+  location?: string;
+  contactPhone?: string;
+  contactEmail?: string;
+  defaultPrinterId?: string;       // bound to registered physical Printer ID
+  isActive: boolean;
+  pricing: StationPricing;
+  retentionHours: number;          // e.g. 24 hours document retention
+  supportedFormats: string[];      // ['PDF', 'JPG', 'JPEG', 'PNG']
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type OrderPaymentStatus =
+  | 'PENDING'
+  | 'PAID_COUNTER'     // Pay at counter chosen & acknowledged
+  | 'PAID_ONLINE'      // Verified online webhook
+  | 'FAILED'
+  | 'REFUNDED';
+
+export type OrderPrintStatus =
+  | 'ORDER_RECEIVED'
+  | 'WAITING_FOR_PAYMENT'
+  | 'QUEUED'
+  | 'PROCESSING'
+  | 'PRINTING'
+  | 'READY_FOR_PICKUP'
+  | 'COMPLETED'
+  | 'CANCELLED'
+  | 'FAILED';
+
+export interface OrderItemOptions {
+  copies: number;
+  pageRange: string;
+  paperSize: 'A4' | 'A3' | 'LETTER' | 'LEGAL';
+  orientation: 'PORTRAIT' | 'LANDSCAPE';
+  colorMode: 'COLOR' | 'MONOCHROME';
+  duplex: boolean;
+}
+
+export interface OrderDocumentItem {
+  id: string;
+  fileName: string;
+  originalName: string;
+  fileSize: number;
+  mimeType: string;
+  filePath: string;
+  pageCount: number;
+  downloadToken: string;
+  options: OrderItemOptions;
+  itemPricePaise: number;
+}
+
+export interface PricingBreakdown {
+  subtotalPaise: number;
+  taxesPaise: number;
+  discountPaise: number;
+  finalTotalPaise: number;
+  currency: string;
+}
+
+export interface PrintOrder {
+  id: string;                      // e.g. "ord-abc123"
+  orderNumber: string;             // e.g. "PP-000123"
+  customerToken: string;           // secure access token for customer tracking link
+  stationId: string;
+  stationSlug: string;
+  stationName: string;
+  workspaceId: string;
+  printerId?: string;
+  gatewayType?: GatewayType;
+  items: OrderDocumentItem[];
+  totalDocuments: number;
+  totalPages: number;
+  totalCopies: number;
+  pricingBreakdown: PricingBreakdown;
+  paymentMethod: 'PAY_AT_COUNTER' | 'ONLINE_PAYMENT';
+  paymentStatus: OrderPaymentStatus;
+  printStatus: OrderPrintStatus;
+  customerNote?: string;
+  customerContact?: string;
+  pickupCode: string;              // 4-digit code shown to counter operator
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number;
+}
+
+export interface OrderAuditEvent {
+  id: string;
+  orderId: string;
+  status: OrderPrintStatus;
+  actor: 'CUSTOMER' | 'OPERATOR' | 'GATEWAY' | 'SYSTEM';
+  message: string;
+  timestamp: number;
+}

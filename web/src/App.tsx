@@ -48,6 +48,9 @@ import { DeviceManagementPage } from './pages/DeviceManagementPage';
 import { PrintQueuePage } from './pages/PrintQueuePage';
 import { PrintHistoryPage } from './pages/PrintHistoryPage';
 import { AccountSettingsPage } from './pages/AccountSettingsPage';
+import { StationCustomerPrintPage } from './pages/StationCustomerPrintPage';
+import { CustomerOrderTrackingPage } from './pages/CustomerOrderTrackingPage';
+import { StationOwnerDashboardPage } from './pages/StationOwnerDashboardPage';
 
 function AuthenticatedApp() {
   const { user, isGuest, recoveryKey } = useAuth();
@@ -216,6 +219,14 @@ function AuthenticatedApp() {
                 printers={printers}
                 onJobCreated={fetchData}
                 onNavigateToQueue={() => setActiveTab('queue')}
+                onOpenPairing={() => setShowPairingModal(true)}
+              />
+            )}
+
+            {activeTab === 'station' && (
+              <StationOwnerDashboardPage
+                printers={printers}
+                devices={devices}
                 onOpenPairing={() => setShowPairingModal(true)}
               />
             )}
@@ -1079,6 +1090,52 @@ function AuroraAuthScreen() {
 
 function MainApp() {
   const { user, isLoading } = useAuth();
+
+  // Public Route Check: Station Customer Page or Customer Order Tracking Page
+  const path = typeof window !== 'undefined' ? window.location.pathname : '';
+  const searchParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
+
+  // 1. /print/:stationSlug or ?station=:slug
+  let stationSlug = '';
+  if (path.startsWith('/print/')) {
+    stationSlug = path.replace('/print/', '').split('/')[0].split('?')[0];
+  } else if (searchParams.get('station')) {
+    stationSlug = searchParams.get('station') || '';
+  }
+
+  // 2. /order/:orderId or ?order=:orderId
+  let orderId = '';
+  const customerToken = searchParams.get('token') || undefined;
+  if (path.startsWith('/order/')) {
+    orderId = path.replace('/order/', '').split('/')[0].split('?')[0];
+  } else if (searchParams.get('order')) {
+    orderId = searchParams.get('order') || '';
+  }
+
+  // Public Station Printing Page (No authentication required)
+  if (stationSlug) {
+    return (
+      <StationCustomerPrintPage
+        stationSlug={stationSlug}
+        onNavigateToOrder={(ordId, token) => {
+          window.location.href = `/order/${ordId}?token=${token}`;
+        }}
+      />
+    );
+  }
+
+  // Public Order Tracking Page (No authentication required)
+  if (orderId) {
+    return (
+      <CustomerOrderTrackingPage
+        orderId={orderId}
+        customerToken={customerToken}
+        onNavigateBackToStation={(slug) => {
+          window.location.href = `/print/${slug}`;
+        }}
+      />
+    );
+  }
 
   if (isLoading) {
     return (

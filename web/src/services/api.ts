@@ -208,4 +208,100 @@ export const api = {
   async retryJob(id: string): Promise<{ message: string; job: PrintJob }> {
     return apiClient.post(`/jobs/${id}/retry`);
   },
+
+  // ==========================================
+  // PRINTER STATION & CUSTOMER ORDERS
+  // ==========================================
+
+  // Public Station & Order Flow
+  async getPublicStation(slug: string): Promise<{
+    station: any;
+    printer: any;
+    isOnline: boolean;
+  }> {
+    return apiClient.get(`/station-public/${encodeURIComponent(slug)}`);
+  },
+
+  async uploadOrderDocuments(formData: FormData): Promise<{
+    message: string;
+    documents: any[];
+  }> {
+    return apiClient.post('/orders/upload', formData, { timeoutMs: 90000 });
+  },
+
+  async calculateOrderPrice(
+    stationId: string,
+    items: any[]
+  ): Promise<{ pricing: any }> {
+    return apiClient.post('/orders/calculate-price', { stationId, items });
+  },
+
+  async createPrintOrder(orderPayload: any): Promise<{
+    message: string;
+    order: any;
+    trackingUrl: string;
+  }> {
+    return apiClient.post('/orders/create', orderPayload);
+  },
+
+  async trackPrintOrder(orderId: string, token?: string): Promise<{
+    order: any;
+    auditEvents: any[];
+  }> {
+    const query = token ? `?token=${encodeURIComponent(token)}` : '';
+    return apiClient.get(`/orders/track/${encodeURIComponent(orderId)}${query}`);
+  },
+
+  async confirmOrderPayAtCounter(orderId: string, token?: string): Promise<{
+    message: string;
+    order: any;
+  }> {
+    return apiClient.post(`/orders/${encodeURIComponent(orderId)}/pay-counter`, {}, {
+      headers: token ? { 'x-customer-token': token } : undefined,
+    });
+  },
+
+  // Station Owner Management API
+  async getOwnerStations(): Promise<{ stations: any[] }> {
+    return apiClient.get('/stations');
+  },
+
+  async createOwnerStation(stationData: any): Promise<{ message: string; station: any }> {
+    return apiClient.post('/stations', stationData);
+  },
+
+  async updateOwnerStation(id: string, updates: any): Promise<{ message: string; station: any }> {
+    return apiClient.patch(`/stations/${encodeURIComponent(id)}`, updates);
+  },
+
+  async regenerateStationQr(id: string): Promise<{ message: string; station: any }> {
+    return apiClient.post(`/stations/${encodeURIComponent(id)}/regenerate-qr`);
+  },
+
+  async toggleStationActive(id: string): Promise<{ message: string; station: any }> {
+    return apiClient.post(`/stations/${encodeURIComponent(id)}/toggle`);
+  },
+
+  async getStationOrders(
+    stationId: string,
+    options?: { status?: string; token?: string }
+  ): Promise<{ orders: any[]; total: number }> {
+    const params = new URLSearchParams();
+    if (options?.status) params.set('status', options.status);
+    if (options?.token) params.set('token', options.token);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return apiClient.get(`/stations/${encodeURIComponent(stationId)}/orders${qs}`);
+  },
+
+  async executeStationOrderAction(
+    stationId: string,
+    orderId: string,
+    action: string,
+    payload?: any
+  ): Promise<{ message: string; order: any }> {
+    return apiClient.post(
+      `/stations/${encodeURIComponent(stationId)}/orders/${encodeURIComponent(orderId)}/action`,
+      { action, ...payload }
+    );
+  },
 };
