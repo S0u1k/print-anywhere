@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { api } from '../services/api';
 import { getSocket } from '../services/socket';
+import { useAuth, getOrCreateBrowserDeviceId } from '../context/AuthContext';
 import { DeviceRole, DeviceType } from '../types';
 import { QrScanner } from './QrScanner';
 import { QrParsedPayload } from '../utils/qrPayloadParser';
@@ -29,9 +30,11 @@ interface PairingModalProps {
 }
 
 export const PairingModal: React.FC<PairingModalProps> = ({ isOpen, onClose, onPaired }) => {
+  const { adoptPairedSession } = useAuth();
   const [activeTab, setActiveTab] = useState<'generate' | 'scan' | 'code'>('generate');
 
   const isMobile = typeof navigator !== 'undefined' && /Mobile|Android|iPhone/i.test(navigator.userAgent);
+  const myBrowserDeviceId = getOrCreateBrowserDeviceId();
 
   // Generator State
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -40,10 +43,11 @@ export const PairingModal: React.FC<PairingModalProps> = ({ isOpen, onClose, onP
   const [timeLeft, setTimeLeft] = useState<number>(120);
   const [generatorRole, setGeneratorRole] = useState<DeviceRole>(isMobile ? 'ANDROID_GATEWAY' : 'CONTROLLER');
   const [generatorDeviceName, setGeneratorDeviceName] = useState<string>(
-    isMobile ? 'Android Phone' : 'Windows Laptop'
+    isMobile ? 'Android Phone' : 'Laptop / PC'
   );
   const [copied, setCopied] = useState<boolean>(false);
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
+  const [generateError, setGenerateError] = useState<string | null>(null);
   const [claimRequest, setClaimRequest] = useState<any | null>(null);
   const [pairSuccess, setPairSuccess] = useState<boolean>(false);
 
@@ -60,23 +64,43 @@ export const PairingModal: React.FC<PairingModalProps> = ({ isOpen, onClose, onP
   // QR Canvas Ref (for Generator QR Code)
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  const completePairingFlow = React.useCallback(
+    (pairedToken?: string | null, pairedWorkspaceId?: string | null, pairedDeviceId?: string) => {
+      if (pairedToken && pairedWorkspaceId) {
+        adoptPairedSession(pairedToken, pairedWorkspaceId, pairedDeviceId || myBrowserDeviceId);
+      }
+      setPairSuccess(true);
+      setClaimRequest(null);
+      setCodeClaimedSession(null);
+      if (onPaired) onPaired();
+      setTimeout(() => onClose(), 2000);
+    },
+    [adoptPairedSession, myBrowserDeviceId, onClose, onPaired]
+  );
+
   // 1. Initialize Pairing Generation
-  const initPairingSession = async (roleOverride?: DeviceRole) => {
+  const initPairingSession = async (roleOverride?: DeviceRole, nameOverride?: string) => {
     if (isGenerating) return;
     try {
       setIsGenerating(true);
+      setGenerateError(null);
       setClaimRequest(null);
       setPairSuccess(false);
 
       const targetRole = roleOverride || generatorRole;
-      const deviceId = `dev-${Date.now().toString().slice(-6)}`;
+      const targetName = (nameOverride || generatorDeviceName || (isMobile ? 'Android Phone' : 'Laptop / PC')).trim();
       const res = await api.createPairingSession({
-        initiatorDeviceId: deviceId,
-        initiatorDeviceName: generatorDeviceName,
+        initiatorDeviceId: myBrowserDeviceId,
+        initiatorDeviceName: targetName,
         initiatorDeviceType: (isMobile ? 'PHONE' : 'LAPTOP') as DeviceType,
-        initiatorOs: navigator.platform || (isMobile ? 'Android 12' : 'Windows 11'),
+        initiatorOs: navigator.platform || (isMobile ? 'Android' : 'Windows 11'),
         initiatorGatewayRole: targetRole,
-        printerModel: targetRole === 'WINDOWS_GATEWAY' ? 'Canon MG2500 series Printer' : targetRole === 'ANDROID_GATEWAY' ? 'Canon PIXMA MG2570S' : undefined,
+        printerModel:
+          targetRole === 'WINDOWS_GATEWAY'
+            ? 'Canon MG2500 series Printer'
+            : targetRole === 'ANDROID_GATEWAY'
+            ? 'Canon PIXMA MG2570S'
+            : undefined,
       });
 
       setSessionId(res.sessionId);
@@ -103,6 +127,7 @@ export const PairingModal: React.FC<PairingModalProps> = ({ isOpen, onClose, onP
       }
     } catch (err: any) {
       console.error('Failed to create pairing session:', err);
+      setGenerateError(err?.userFriendlyMessage || err?.message || 'Could not generate QR session. Please retry.');
     } finally {
       setIsGenerating(false);
     }
@@ -110,10 +135,32 @@ export const PairingModal: React.FC<PairingModalProps> = ({ isOpen, onClose, onP
 
   const handleGeneratorRoleChange = (newRole: DeviceRole) => {
     setGeneratorRole(newRole);
+    const autoName =
+      newRole === 'WINDOWS_GATEWAY'
+        ? 'Windows Laptop (Printer Host)'
+        : newRole === 'ANDROID_GATEWAY'
+        ? 'Android Phone (USB OTG)'
+        : isMobile
+        ? 'Android Phone'
+        : 'Laptop / PC';
+    setGeneratorDeviceName(autoName);
     if (!claimRequest && !pairSuccess) {
-      initPairingSession(newRole);
+      initPairingSession(newRole, autoName);
     }
   };
+
+  // Reset completion state when modal opens fresh
+  useEffect(() => {
+    if (isOpen) {
+      setPairSuccess(false);
+      setManualError(null);
+      setCodeClaimedSession(null);
+      setClaimRequest(null);
+      setGenerateError(null);
+    } else {
+      setSessionId(null);
+    }
+  }, [isOpen]);
 
   useEffect(() => {
     if (isOpen && activeTab === 'generate') {
@@ -137,24 +184,15 @@ export const PairingModal: React.FC<PairingModalProps> = ({ isOpen, onClose, onP
             initiator: statusRes.initiator,
           });
         } else if (statusRes.status === 'COMPLETED') {
-          if (statusRes.initiatorToken) {
-            localStorage.setItem('pocketprint_token', statusRes.initiatorToken);
-          }
-          if (statusRes.workspaceId) {
-            localStorage.setItem('pocketprint_workspace_id', statusRes.workspaceId);
-          }
-          setPairSuccess(true);
-          setClaimRequest(null);
-          if (onPaired) onPaired();
-          setTimeout(() => onClose(), 2500);
+          completePairingFlow(statusRes.initiatorToken, statusRes.workspaceId, myBrowserDeviceId);
         }
       } catch (err) {
         // Silent catch for background poll
       }
-    }, 2000);
+    }, 1800);
 
     return () => clearInterval(pollInterval);
-  }, [isOpen, activeTab, sessionId, pairSuccess, claimRequest, onPaired, onClose]);
+  }, [isOpen, activeTab, sessionId, pairSuccess, claimRequest, completePairingFlow, myBrowserDeviceId]);
 
   // Polling for Claimer (checks when host approves the claim)
   useEffect(() => {
@@ -165,16 +203,7 @@ export const PairingModal: React.FC<PairingModalProps> = ({ isOpen, onClose, onP
       try {
         const statusRes = await api.getPairingSessionStatus(claimSessionId);
         if (statusRes.status === 'COMPLETED') {
-          if (statusRes.claimerToken) {
-            localStorage.setItem('pocketprint_token', statusRes.claimerToken);
-          }
-          if (statusRes.workspaceId) {
-            localStorage.setItem('pocketprint_workspace_id', statusRes.workspaceId);
-          }
-          setPairSuccess(true);
-          setCodeClaimedSession(null);
-          if (onPaired) onPaired();
-          setTimeout(() => onClose(), 2500);
+          completePairingFlow(statusRes.claimerToken, statusRes.workspaceId, myBrowserDeviceId);
         } else if (statusRes.status === 'CANCELLED') {
           setManualError('Pairing request was declined by the host device.');
           setCodeClaimedSession(null);
@@ -185,10 +214,10 @@ export const PairingModal: React.FC<PairingModalProps> = ({ isOpen, onClose, onP
       } catch (err) {
         // Silent catch for background poll
       }
-    }, 2000);
+    }, 1800);
 
     return () => clearInterval(pollInterval);
-  }, [isOpen, activeTab, codeClaimedSession, pairSuccess, onPaired, onClose]);
+  }, [isOpen, activeTab, codeClaimedSession, pairSuccess, completePairingFlow, myBrowserDeviceId]);
 
   // Countdown Timer
   useEffect(() => {
@@ -215,20 +244,9 @@ export const PairingModal: React.FC<PairingModalProps> = ({ isOpen, onClose, onP
 
     const handleCompleted = (data: any) => {
       console.log('Pairing completed:', data);
-      if (data.claimerToken) {
-        localStorage.setItem('pocketprint_token', data.claimerToken);
-      } else if (data.initiatorToken) {
-        localStorage.setItem('pocketprint_token', data.initiatorToken);
-      }
-      if (data.workspaceId) {
-        localStorage.setItem('pocketprint_workspace_id', data.workspaceId);
-      }
-      setPairSuccess(true);
-      setClaimRequest(null);
-      if (onPaired) onPaired();
-      setTimeout(() => {
-        onClose();
-      }, 2500);
+      const isInitiator = data.initiatorDevice?.deviceId === myBrowserDeviceId;
+      const nextToken = isInitiator ? data.initiatorToken : data.claimerToken || data.initiatorToken;
+      completePairingFlow(nextToken, data.workspaceId, myBrowserDeviceId);
     };
 
     const handleCancelled = () => {
@@ -245,7 +263,7 @@ export const PairingModal: React.FC<PairingModalProps> = ({ isOpen, onClose, onP
       socket.off('pairing:completed', handleCompleted);
       socket.off('pairing:cancelled', handleCancelled);
     };
-  }, [onPaired, onClose]);
+  }, [completePairingFlow, myBrowserDeviceId]);
 
   // Copy code handler
   const handleCopyCode = () => {
@@ -260,22 +278,18 @@ export const PairingModal: React.FC<PairingModalProps> = ({ isOpen, onClose, onP
     try {
       if (approved) {
         const res = await api.approvePairingSession(sessionId, true);
-        if (res.initiatorToken) {
-          localStorage.setItem('pocketprint_token', res.initiatorToken);
-        }
-        if (res.workspaceId || res.session?.workspaceId) {
-          localStorage.setItem('pocketprint_workspace_id', (res.workspaceId || res.session?.workspaceId)!);
-        }
-        setPairSuccess(true);
-        setClaimRequest(null);
-        if (onPaired) onPaired();
-        setTimeout(() => onClose(), 2500);
+        completePairingFlow(
+          res.initiatorToken,
+          res.workspaceId || res.session?.workspaceId,
+          res.initiatorDevice?.deviceId || myBrowserDeviceId
+        );
       } else {
         await api.cancelPairingSession(sessionId);
         setClaimRequest(null);
       }
     } catch (err: any) {
       console.error('Approval failed:', err);
+      setGenerateError(err?.message || 'Approval failed. Please try again.');
     }
   };
 
@@ -291,15 +305,19 @@ export const PairingModal: React.FC<PairingModalProps> = ({ isOpen, onClose, onP
 
     try {
       setIsSubmittingCode(true);
-      const myDeviceId = `dev-${Date.now().toString().slice(-6)}`;
       const res = await api.claimPairingByCode({
         pairingCode: cleanCode,
-        claimerDeviceId: myDeviceId,
+        claimerDeviceId: myBrowserDeviceId,
         claimerDeviceName: manualDeviceName,
         claimerDeviceType: (isMobile ? 'PHONE' : 'LAPTOP') as DeviceType,
-        claimerOs: navigator.platform || (isMobile ? 'Android 12' : 'Windows 11'),
+        claimerOs: navigator.platform || (isMobile ? 'Android' : 'Windows 11'),
         claimerGatewayRole: manualRole,
-        printerModel: manualRole === 'ANDROID_GATEWAY' ? 'Canon PIXMA MG2570S' : undefined,
+        printerModel:
+          manualRole === 'WINDOWS_GATEWAY'
+            ? 'Canon MG2500 series Printer'
+            : manualRole === 'ANDROID_GATEWAY'
+            ? 'Canon PIXMA MG2570S'
+            : undefined,
       });
 
       setCodeClaimedSession(res);
@@ -336,31 +354,31 @@ export const PairingModal: React.FC<PairingModalProps> = ({ isOpen, onClose, onP
   // Submit QR pairing payload (from camera scanner)
   const handleQrScanSuccess = async (payload: QrParsedPayload) => {
     setManualError(null);
-    const myDeviceId = `dev-${Date.now().toString().slice(-6)}`;
-    const myOs = navigator.platform || (isMobile ? 'Android 14' : 'Windows 11');
+    const myOs = navigator.platform || (isMobile ? 'Android' : 'Windows 11');
+    const claimBody = {
+      qrToken: payload.qrToken,
+      pairingCode: payload.pairingCode,
+      claimerDeviceId: myBrowserDeviceId,
+      claimerDeviceName: manualDeviceName,
+      claimerDeviceType: (isMobile ? 'PHONE' : 'LAPTOP') as DeviceType,
+      claimerOs: myOs,
+      claimerGatewayRole: manualRole,
+      printerModel:
+        manualRole === 'WINDOWS_GATEWAY'
+          ? 'Canon MG2500 series Printer'
+          : manualRole === 'ANDROID_GATEWAY'
+          ? 'Canon PIXMA MG2570S'
+          : undefined,
+    };
 
     try {
       let res: any;
       if (payload.sessionId) {
-        res = await api.claimPairingSession(payload.sessionId, {
-          qrToken: payload.qrToken,
-          pairingCode: payload.pairingCode,
-          claimerDeviceId: myDeviceId,
-          claimerDeviceName: manualDeviceName,
-          claimerDeviceType: (isMobile ? 'PHONE' : 'LAPTOP') as DeviceType,
-          claimerOs: myOs,
-          claimerGatewayRole: manualRole,
-          printerModel: manualRole === 'ANDROID_GATEWAY' ? 'Canon PIXMA MG2570S' : undefined,
-        });
+        res = await api.claimPairingSession(payload.sessionId, claimBody);
       } else if (payload.pairingCode) {
         res = await api.claimPairingByCode({
+          ...claimBody,
           pairingCode: payload.pairingCode,
-          claimerDeviceId: myDeviceId,
-          claimerDeviceName: manualDeviceName,
-          claimerDeviceType: (isMobile ? 'PHONE' : 'LAPTOP') as DeviceType,
-          claimerOs: myOs,
-          claimerGatewayRole: manualRole,
-          printerModel: manualRole === 'ANDROID_GATEWAY' ? 'Canon PIXMA MG2570S' : undefined,
         });
       } else {
         throw new Error('Unrecognized QR Code payload');
@@ -456,22 +474,45 @@ export const PairingModal: React.FC<PairingModalProps> = ({ isOpen, onClose, onP
           {/* TAB 1: GENERATE QR / CODE */}
           {activeTab === 'generate' && (
             <div className="flex flex-col items-center text-center space-y-4">
-              {/* Role Configuration */}
-              <div className="w-full flex items-center justify-between p-3 bg-neutral-950/60 border border-neutral-800 rounded-xl text-left">
+              {/* Role & Name Configuration */}
+              <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-3 bg-neutral-950/60 border border-neutral-800 rounded-xl text-left">
                 <div>
-                  <div className="text-xs font-medium text-white">This Device Functionality</div>
-                  <div className="text-[11px] text-neutral-400">Configure role for remote printing</div>
+                  <label className="block text-[11px] font-medium text-neutral-400 mb-1">This Device Name</label>
+                  <input
+                    type="text"
+                    value={generatorDeviceName}
+                    onChange={(e) => setGeneratorDeviceName(e.target.value)}
+                    className="w-full bg-neutral-900 border border-neutral-700 text-xs text-neutral-200 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-emerald-500"
+                  />
                 </div>
-                <select
-                  value={generatorRole}
-                  onChange={(e) => handleGeneratorRoleChange(e.target.value as DeviceRole)}
-                  className="bg-neutral-800 border border-neutral-700 text-xs text-neutral-200 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-emerald-500"
-                >
-                  <option value="CONTROLLER">Remote Controller (Send Prints)</option>
-                  <option value="WINDOWS_GATEWAY">Windows Gateway (Canon USB)</option>
-                  <option value="ANDROID_GATEWAY">Android Gateway (USB OTG)</option>
-                </select>
+                <div>
+                  <label className="block text-[11px] font-medium text-neutral-400 mb-1">This Device Role</label>
+                  <select
+                    value={generatorRole}
+                    onChange={(e) => handleGeneratorRoleChange(e.target.value as DeviceRole)}
+                    className="w-full bg-neutral-800 border border-neutral-700 text-xs text-neutral-200 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-emerald-500"
+                  >
+                    <option value="CONTROLLER">Sender / Receiver Browser</option>
+                    <option value="WINDOWS_GATEWAY">Windows Gateway (Canon USB)</option>
+                    <option value="ANDROID_GATEWAY">Android Gateway (USB OTG)</option>
+                  </select>
+                </div>
               </div>
+
+              {generateError && (
+                <div className="w-full p-3 bg-rose-500/10 border border-rose-500/40 text-rose-300 text-xs rounded-xl flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-left">
+                    <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                    <span>{generateError}</span>
+                  </div>
+                  <button
+                    onClick={() => initPairingSession()}
+                    className="px-2.5 py-1 bg-rose-500/20 hover:bg-rose-500/30 rounded text-[11px] font-semibold shrink-0"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
 
               {/* QR Code Canvas */}
               <div className="relative p-4 bg-white rounded-2xl shadow-inner flex flex-col items-center">

@@ -53,7 +53,7 @@ import { CustomerOrderTrackingPage } from './pages/CustomerOrderTrackingPage';
 import { StationOwnerDashboardPage } from './pages/StationOwnerDashboardPage';
 
 function AuthenticatedApp() {
-  const { user, isGuest, recoveryKey } = useAuth();
+  const { user, isGuest, recoveryKey, deviceId: myDeviceId } = useAuth();
   const toast = useToast();
 
   const [activeTab, setActiveTab] = useState<string>('dashboard');
@@ -61,11 +61,13 @@ function AuthenticatedApp() {
   const [showPairingModal, setShowPairingModal] = useState<boolean>(false);
   const [showRecoveryModal, setShowRecoveryModal] = useState<boolean>(false);
   const [copiedKey, setCopiedKey] = useState<boolean>(false);
+  const [relayHealth, setRelayHealth] = useState<{ firebaseConfigured?: boolean; runtime?: string } | null>(null);
 
   const [devices, setDevices] = useState<Device[]>([]);
   const [printers, setPrinters] = useState<PrinterType[]>([]);
   const [jobs, setJobs] = useState<PrintJob[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [, setLoading] = useState<boolean>(true);
+  const seenJobIdsRef = useRef<Set<string> | null>(null);
 
   // Active device fallback
   const activeDevice = devices.find((d) => d.isOnline) || (devices.length > 0 ? devices[0] : null);
@@ -84,17 +86,50 @@ function AuthenticatedApp() {
       setDevices(devRes.devices);
       setPrinters(prnRes.printers);
       setJobs(jobRes.jobs);
+
+      // Alert when a new file/print job arrives for this paired device
+      if (seenJobIdsRef.current === null) {
+        seenJobIdsRef.current = new Set(jobRes.jobs.map((j) => j.id));
+      } else {
+        for (const job of jobRes.jobs) {
+          if (!seenJobIdsRef.current.has(job.id)) {
+            seenJobIdsRef.current.add(job.id);
+            const isForMe = myDeviceId && job.deviceId === myDeviceId;
+            if (isForMe && ['QUEUED', 'DISPATCHED', 'SENT_TO_DEVICE'].includes(job.status)) {
+              toast.info(
+                `Received "${job.originalName}"! Open Print Queue to View, Download, or Print.`,
+                'New File Received'
+              );
+            }
+          }
+        }
+      }
     } catch (err) {
       console.error('Failed to load application telemetry:', err);
     } finally {
       setLoading(false);
     }
+  }, [myDeviceId, toast]);
+
+  useEffect(() => {
+    api.checkHealth().then(setRelayHealth).catch(() => {});
   }, []);
 
   useEffect(() => {
     fetchData();
-    const interval = setInterval(fetchData, 8000);
-    return () => clearInterval(interval);
+    const interval = setInterval(fetchData, 3500);
+    const onFocusOrVisible = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        fetchData();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
   }, [fetchData]);
 
   // Open pairing modal automatically if requested by Mode C flow
@@ -189,6 +224,18 @@ function AuthenticatedApp() {
           </div>
         )}
 
+        {/* Cloud Relay Persistence Status Banner if Vercel lacks Firestore Admin credentials */}
+        {relayHealth?.runtime === 'vercel-serverless' && relayHealth.firebaseConfigured === false && (
+          <div className="bg-amber-950/70 border-b border-amber-500/30 px-4 py-1.5 flex items-center justify-between text-[11px] text-amber-200">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span>
+                <strong>Ephemeral Relay Mode:</strong> Add <code>FIREBASE_SERVICE_ACCOUNT_JSON</code> in Vercel Environment Variables to connect your Firestore database permanently across all devices.
+              </span>
+            </div>
+          </div>
+        )}
+
         <TopNav
           currentTab={activeTab}
           activeDevice={activeDevice}
@@ -245,7 +292,12 @@ function AuthenticatedApp() {
             )}
 
             {activeTab === 'queue' && (
-              <PrintQueuePage jobs={jobs} onRefresh={fetchData} />
+              <PrintQueuePage
+                jobs={jobs}
+                devices={devices}
+                onRefresh={fetchData}
+                onNavigateToPrint={() => setActiveTab('print')}
+              />
             )}
 
             {activeTab === 'history' && (

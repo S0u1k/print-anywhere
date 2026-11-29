@@ -9,6 +9,7 @@ import {
   FileText,
   Clock,
   Eye,
+  Download,
   CheckCircle2,
   AlertTriangle,
   RefreshCw,
@@ -63,10 +64,26 @@ export const PrintHistoryPage: React.FC<PrintHistoryPageProps> = ({ jobs, onRefr
   const handleRetry = async (jobId: string) => {
     try {
       await api.retryJob(jobId);
-      toast.success('Job re-queued for transmission to phone');
+      toast.success('Job re-queued for transmission');
       onRefresh();
     } catch (e: any) {
       toast.error(e.message || 'Failed to retry job');
+    }
+  };
+
+  const handleDownload = async (job: PrintJob) => {
+    try {
+      const { blob } = await api.fetchJobFileBlob(job.id, true);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = job.originalName || job.fileName || 'document';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } catch (e: any) {
+      toast.error(e.message || 'File is no longer cached on server', 'Download Unavailable');
     }
   };
 
@@ -183,6 +200,14 @@ export const PrintHistoryPage: React.FC<PrintHistoryPageProps> = ({ jobs, onRefr
                     </TableCell>
                     <TableCell className="text-right whitespace-nowrap">
                       <div className="flex items-center justify-end gap-2">
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => handleDownload(job)}
+                          leftIcon={<Download className="w-3.5 h-3.5" />}
+                        >
+                          Save
+                        </Button>
                         <Button
                           variant="ghost"
                           size="xs"

@@ -303,7 +303,8 @@ async function startLaptopAgent() {
     if (!fs.existsSync(tempDir)) {
       fs.mkdirSync(tempDir, { recursive: true });
     }
-    const localPdfPath = path.join(tempDir, `${job.id}.pdf`);
+    const ext = path.extname(job.originalName || job.fileName || '') || '.pdf';
+    const localPdfPath = path.join(tempDir, `${job.id}${ext}`);
 
     try {
       // Step 1: RECEIVED_BY_GATEWAY

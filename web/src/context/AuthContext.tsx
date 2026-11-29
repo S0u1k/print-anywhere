@@ -1,13 +1,31 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { User, GuestWorkspace } from '../types';
 import { api } from '../services/api';
 import { authenticateAnonymousGuest } from '../services/firebase';
 import { connectSocket, disconnectSocket } from '../services/socket';
 
+export function getOrCreateBrowserDeviceId(): string {
+  if (typeof localStorage === 'undefined') {
+    return `dev-${Date.now().toString().slice(-6)}`;
+  }
+  const existing = localStorage.getItem('pocketprint_this_device_id');
+  if (existing && existing.trim()) {
+    return existing.trim();
+  }
+  const suffix =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().slice(0, 8)
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const generated = `dev-${suffix}`;
+  localStorage.setItem('pocketprint_this_device_id', generated);
+  return generated;
+}
+
 interface AuthContextType {
   user: User | null;
   token: string | null;
   workspaceId: string | null;
+  deviceId: string | null;
   isGuest: boolean;
   recoveryKey: string | null;
   isLoading: boolean;
@@ -15,6 +33,7 @@ interface AuthContextType {
   continueAsGuest: (name?: string) => Promise<{ workspaceId: string; recoveryKey: string }>;
   recoverGuest: (recoveryKey: string) => Promise<void>;
   setGuestSession: (token: string, workspace: GuestWorkspace, recoveryKey?: string) => void;
+  adoptPairedSession: (newToken: string, newWorkspaceId: string, pairedDeviceId?: string) => void;
   logout: () => void;
 }
 
@@ -24,6 +43,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [user, setUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(localStorage.getItem('pocketprint_token'));
   const [workspaceId, setWorkspaceId] = useState<string | null>(localStorage.getItem('pocketprint_workspace_id'));
+  const [deviceId, setDeviceId] = useState<string | null>(localStorage.getItem('pocketprint_this_device_id'));
   const [isGuest, setIsGuest] = useState<boolean>(localStorage.getItem('pocketprint_is_guest') === 'true');
   const [recoveryKey, setRecoveryKey] = useState<string | null>(localStorage.getItem('pocketprint_recovery_key'));
   const [isLoading, setIsLoading] = useState<boolean>(true);
@@ -37,6 +57,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           if (res.workspaceId) {
             setWorkspaceId(res.workspaceId);
             localStorage.setItem('pocketprint_workspace_id', res.workspaceId);
+          }
+          if ((res as any).deviceId) {
+            setDeviceId((res as any).deviceId);
+            localStorage.setItem('pocketprint_this_device_id', (res as any).deviceId);
           }
           connectSocket(token);
         } catch (e: any) {
@@ -138,6 +162,37 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     connectSocket(newToken);
   };
 
+  const adoptPairedSession = useCallback(
+    (newToken: string, newWorkspaceId: string, pairedDeviceId?: string) => {
+      if (newToken) {
+        localStorage.setItem('pocketprint_token', newToken);
+      }
+      if (newWorkspaceId) {
+        localStorage.setItem('pocketprint_workspace_id', newWorkspaceId);
+        const guest = newWorkspaceId.startsWith('ws-');
+        localStorage.setItem('pocketprint_is_guest', guest ? 'true' : 'false');
+        setIsGuest(guest);
+        setWorkspaceId(newWorkspaceId);
+      }
+      if (pairedDeviceId) {
+        localStorage.setItem('pocketprint_this_device_id', pairedDeviceId);
+        setDeviceId(pairedDeviceId);
+      }
+      if (newToken) {
+        setToken(newToken);
+        connectSocket(newToken);
+      }
+      setUser((prev) =>
+        prev || {
+          id: newWorkspaceId,
+          email: `paired-${newWorkspaceId.slice(-6)}@pocketprint.local`,
+          name: 'Paired Workspace',
+        }
+      );
+    },
+    []
+  );
+
   const logout = () => {
     localStorage.removeItem('pocketprint_token');
     localStorage.removeItem('pocketprint_workspace_id');
@@ -157,6 +212,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         user,
         token,
         workspaceId,
+        deviceId,
         isGuest,
         recoveryKey,
         isLoading,
@@ -164,6 +220,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         continueAsGuest,
         recoverGuest,
         setGuestSession,
+        adoptPairedSession,
         logout,
       }}
     >

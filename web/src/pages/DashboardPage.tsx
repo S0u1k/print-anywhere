@@ -2,6 +2,13 @@ import React, { useState } from 'react';
 import { Device, Printer as PrinterType, PrintJob } from '../types';
 import { StatusBadge } from '../components/StatusBadge';
 import { api } from '../services/api';
+import { useAuth } from '../context/AuthContext';
+import {
+  isSupportedPrintFile,
+  prepareFileForUpload,
+  MAX_RELAY_FILE_SIZE_BYTES,
+  MAX_RELAY_FILE_SIZE_MB,
+} from '../utils/documentFileUtils';
 import {
   Printer,
   UploadCloud,
@@ -46,6 +53,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   onNavigateToQueue,
 }) => {
   const toast = useToast();
+  const { deviceId: myDeviceId } = useAuth();
   const [quickFile, setQuickFile] = useState<File | null>(null);
   const [selectedDestinationId, setSelectedDestinationId] = useState<string>('');
   const [copies, setCopies] = useState<number>(1);
@@ -69,8 +77,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     );
   };
 
-  const windowsGateways = devices.filter((d) => d.gatewayType === 'WINDOWS_HOST');
-  const androidGateways = devices.filter((d) => d.gatewayType === 'ANDROID_USB' || (!d.gatewayType && !d.name.includes('Windows')));
+  const windowsGateways = devices.filter((d) => d.gatewayType === 'WINDOWS_HOST' || d.roles?.includes('WINDOWS_GATEWAY'));
+  const androidGateways = devices.filter((d) => d.gatewayType === 'ANDROID_USB' || d.roles?.includes('ANDROID_GATEWAY'));
 
   const activeWindows = windowsGateways.filter((d) => d.isOnline);
   const activeAndroid = androidGateways.filter((d) => d.isOnline);
@@ -85,16 +93,31 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const failedJobs = jobs.filter((j) => j.status === 'FAILED');
   const recentJobs = jobs.slice(0, 6);
 
-  // Default destination to first available printer or device
+  const printerDeviceIds = new Set(printers.map((p) => p.deviceId));
+  const extraDevices = devices.filter((d) => !printerDeviceIds.has(d.id));
+
+  // Default destination to remote paired printer or device
   React.useEffect(() => {
-    if (!selectedDestinationId) {
-      if (printers.length > 0) {
+    const isValid =
+      (selectedDestinationId.startsWith('printer:') && printers.some((p) => `printer:${p.id}` === selectedDestinationId)) ||
+      (selectedDestinationId.startsWith('device:') && devices.some((d) => `device:${d.id}` === selectedDestinationId));
+
+    if (!isValid) {
+      const remotePrn = printers.find((p) => p.deviceId !== myDeviceId);
+      const remoteDev = devices.find((d) => d.id !== myDeviceId);
+      if (remotePrn) {
+        setSelectedDestinationId(`printer:${remotePrn.id}`);
+      } else if (remoteDev) {
+        setSelectedDestinationId(`device:${remoteDev.id}`);
+      } else if (printers.length > 0) {
         setSelectedDestinationId(`printer:${printers[0].id}`);
       } else if (devices.length > 0) {
         setSelectedDestinationId(`device:${devices[0].id}`);
+      } else {
+        setSelectedDestinationId('');
       }
     }
-  }, [printers, devices, selectedDestinationId]);
+  }, [printers, devices, myDeviceId, selectedDestinationId]);
 
   const handleQuickUpload = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -453,23 +476,37 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               <span>Quick Print Dispatch</span>
             </CardTitle>
             <CardDescription>
-              Route a PDF immediately to your preferred gateway
+              Send a PDF or photo immediately to your paired device
             </CardDescription>
           </CardHeader>
           <CardContent>
             <form onSubmit={handleQuickUpload} className="space-y-4">
               {/* Dropzone */}
               <div>
-                <label className="block text-xs font-semibold text-gray-300 mb-1.5">PDF Document</label>
+                <label className="block text-xs font-semibold text-gray-300 mb-1.5">PDF Document or Photo</label>
                 <div className="border-2 border-dashed border-gray-700/80 rounded-xl p-4 text-center hover:border-blue-500 transition-colors bg-[#162032]/40">
                   <input
                     type="file"
-                    accept="application/pdf"
+                    accept="application/pdf,image/jpeg,image/png,image/webp,.pdf,.jpg,.jpeg,.png,.webp"
                     id="quick-pdf"
                     className="hidden"
-                    onChange={(e) => {
+                    onChange={async (e) => {
                       if (e.target.files && e.target.files[0]) {
-                        setQuickFile(e.target.files[0]);
+                        const raw = e.target.files[0];
+                        if (!isSupportedPrintFile(raw)) {
+                          toast.error('Please select a PDF or photo (JPG, PNG, WEBP)', 'Unsupported File');
+                          return;
+                        }
+                        const prepared = await prepareFileForUpload(raw);
+                        if (prepared.file.size > MAX_RELAY_FILE_SIZE_BYTES) {
+                          toast.error(
+                            `File exceeds ${MAX_RELAY_FILE_SIZE_MB} MB limit (${(prepared.file.size / (1024 * 1024)).toFixed(2)} MB).`,
+                            'File Too Large'
+                          );
+                          e.target.value = '';
+                          return;
+                        }
+                        setQuickFile(prepared.file);
                       }
                     }}
                   />
@@ -481,8 +518,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                       </span>
                     ) : (
                       <>
-                        <span className="text-xs text-gray-300 font-medium block">Click to select PDF</span>
-                        <span className="text-[11px] text-gray-500 block mt-0.5">Supports standard A4 documents</span>
+                        <span className="text-xs text-gray-300 font-medium block">Click to select PDF or Photo</span>
+                        <span className="text-[11px] text-gray-500 block mt-0.5">PDF, JPG, PNG, WEBP up to {MAX_RELAY_FILE_SIZE_MB} MB</span>
                       </>
                     )}
                   </label>
@@ -491,27 +528,27 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
               {/* Target Printer / Gateway Selection */}
               <div>
-                <label className="block text-xs font-semibold text-gray-300 mb-1.5">Destination Printer & Gateway</label>
+                <label className="block text-xs font-semibold text-gray-300 mb-1.5">Destination Device / Printer</label>
                 <select
                   value={selectedDestinationId}
                   onChange={(e) => setSelectedDestinationId(e.target.value)}
                   className="w-full bg-[#162032] border border-gray-700/80 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500"
                 >
-                  {printers.length > 0 ? (
-                    printers.map((p) => (
-                      <option key={p.id} value={`printer:${p.id}`}>
-                        {p.gatewayType === 'WINDOWS_HOST' ? '💻 [Windows Laptop]' : '📱 [Android Phone]'} {p.name} ({p.connectionType})
-                      </option>
-                    ))
-                  ) : devices.length > 0 ? (
-                    devices.map((d) => (
-                      <option key={d.id} value={`device:${d.id}`}>
-                        {d.gatewayType === 'WINDOWS_HOST' ? '💻 [Windows Laptop]' : '📱 [Android Phone]'} {d.name}
-                      </option>
-                    ))
-                  ) : (
-                    <option value="">No gateways available</option>
+                  {printers.length === 0 && extraDevices.length === 0 && (
+                    <option value="">No paired devices available</option>
                   )}
+                  {printers.map((p) => (
+                    <option key={p.id} value={`printer:${p.id}`}>
+                      {p.gatewayType === 'WINDOWS_HOST' ? '💻 [Windows Laptop]' : '📱 [Android Phone]'} {p.name}
+                      {p.deviceId === myDeviceId ? ' (This Device)' : ''}
+                    </option>
+                  ))}
+                  {extraDevices.map((d) => (
+                    <option key={d.id} value={`device:${d.id}`}>
+                      {d.gatewayType === 'WINDOWS_HOST' || d.deviceType === 'LAPTOP' ? '💻' : '📱'} {d.name}
+                      {d.id === myDeviceId ? ' (This Device)' : ''}
+                    </option>
+                  ))}
                 </select>
               </div>
 

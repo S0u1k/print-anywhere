@@ -1,6 +1,7 @@
 // Lazy-loaded Firebase Admin module to support serverless, local, and hybrid execution environments
 let firebaseApp: any = null;
 let isInitialized = false;
+let firestoreInstance: any = null;
 
 export function initializeFirebaseAdmin(): any {
   if (isInitialized && firebaseApp) {
@@ -10,6 +11,7 @@ export function initializeFirebaseAdmin(): any {
   // If no Firebase credentials exist in environment, skip loading firebase-admin
   const hasCreds =
     process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
+    process.env.FIREBASE_SERVICE_ACCOUNT_BASE64 ||
     (process.env.FIREBASE_PROJECT_ID && process.env.FIREBASE_CLIENT_EMAIL && process.env.FIREBASE_PRIVATE_KEY) ||
     process.env.GOOGLE_APPLICATION_CREDENTIALS ||
     process.env.FIREBASE_CONFIG;
@@ -23,17 +25,29 @@ export function initializeFirebaseAdmin(): any {
   try {
     // Dynamically load firebase-admin/app only when credentials are provided
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { initializeApp, cert } = require('firebase-admin/app');
+    const { initializeApp, getApps, cert } = require('firebase-admin/app');
 
-    // 1. Try single JSON string env var
-    const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
-    if (serviceAccountJson) {
-      const parsed = JSON.parse(serviceAccountJson);
+    const existingApps = getApps();
+    if (existingApps && existingApps.length > 0) {
+      firebaseApp = existingApps[0];
+      isInitialized = true;
+      return firebaseApp;
+    }
+
+    // 1. Try single JSON string or Base64 JSON env var
+    const rawJson =
+      process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
+      (process.env.FIREBASE_SERVICE_ACCOUNT_BASE64
+        ? Buffer.from(process.env.FIREBASE_SERVICE_ACCOUNT_BASE64, 'base64').toString('utf-8')
+        : '');
+
+    if (rawJson) {
+      const parsed = JSON.parse(rawJson);
       firebaseApp = initializeApp({
         credential: cert(parsed),
         projectId: parsed.project_id,
         databaseURL: process.env.FIREBASE_DATABASE_URL || `https://${parsed.project_id}-default-rtdb.firebaseio.com`,
-        storageBucket: process.env.FIREBASE_STORAGE_BUCKET || `${parsed.project_id}.appspot.com`,
+        storageBucket: process.env.FIREBASE_STORAGE_BUCKET || `${parsed.project_id}.firebasestorage.app`,
       });
       isInitialized = true;
       console.log(`[Firebase Admin] Initialized with Service Account JSON for project: ${parsed.project_id}`);
@@ -96,10 +110,17 @@ export function getFirebaseAuth(): any {
 
 export function getFirestoreDb(): any {
   if (!isFirebaseConfigured() || !firebaseApp) return null;
+  if (firestoreInstance) return firestoreInstance;
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { getFirestore } = require('firebase-admin/firestore');
-    return getFirestore(firebaseApp);
+    firestoreInstance = getFirestore(firebaseApp);
+    try {
+      firestoreInstance.settings({ ignoreUndefinedProperties: true });
+    } catch {
+      // Settings already applied
+    }
+    return firestoreInstance;
   } catch (err: any) {
     console.error('[Firebase Firestore] Failed to load firestore:', err.message);
     return null;

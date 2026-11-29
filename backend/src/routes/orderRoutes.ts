@@ -167,18 +167,21 @@ router.get('/station-public/:slug', (req: Request, res: Response) => {
 });
 
 // 2. Public Multi-Document Upload for Customer Order
-router.post('/orders/upload', upload.array('files', 10), (req: Request, res: Response) => {
+router.post('/orders/upload', upload.array('files', 10), async (req: Request, res: Response) => {
   const files = req.files as Express.Multer.File[];
   if (!files || files.length === 0) {
     res.status(400).json({ error: 'No files uploaded. Please select at least one document.' });
     return;
   }
 
-  const processedItems = files.map((file) => {
+  const processedItems = [];
+  for (const file of files) {
     const analysis = analyzeDocument(file.path, file.mimetype, file.originalname);
     const downloadToken = generateExpiringDownloadToken(`ord-item-${uuidv4().substring(0, 8)}`, 120);
 
-    return {
+    await store.saveFileBuffer(file.filename, file.path, file.mimetype, file.originalname);
+
+    processedItems.push({
       id: `doc-${uuidv4().substring(0, 8)}`,
       fileName: file.filename,
       originalName: file.originalname,
@@ -190,8 +193,8 @@ router.post('/orders/upload', upload.array('files', 10), (req: Request, res: Res
       downloadToken,
       isValid: analysis.isValid,
       error: analysis.error,
-    };
-  });
+    });
+  }
 
   res.json({
     message: `${files.length} document(s) uploaded successfully`,
@@ -224,7 +227,7 @@ router.post('/orders/calculate-price', (req: Request, res: Response) => {
 });
 
 // 4. Create Customer Order
-router.post('/orders/create', (req: Request, res: Response) => {
+router.post('/orders/create', async (req: Request, res: Response) => {
   const {
     stationSlug,
     stationId,
@@ -326,6 +329,7 @@ router.post('/orders/create', (req: Request, res: Response) => {
   };
 
   store.createOrder(order);
+  await store.flushSync();
 
   res.status(201).json({
     message: 'Print order placed successfully',
@@ -368,7 +372,7 @@ router.get('/orders/track/:orderId', (req: Request, res: Response) => {
 });
 
 // 6. Confirm Pay at Counter
-router.post('/orders/:orderId/pay-counter', (req: Request, res: Response) => {
+router.post('/orders/:orderId/pay-counter', async (req: Request, res: Response) => {
   const orderId = String(req.params.orderId);
   const token = (req.query.token as string) || (req.headers['x-customer-token'] as string);
 
@@ -385,6 +389,7 @@ router.post('/orders/:orderId/pay-counter', (req: Request, res: Response) => {
 
   store.updateOrderPayment(order.id, 'PAID_COUNTER', 'CUSTOMER', 'Customer confirmed Pay at Counter');
   store.updateOrderStatus(order.id, 'QUEUED', 'CUSTOMER', 'Order queued for counter operator approval');
+  await store.flushSync();
 
   res.json({ message: 'Pay at counter confirmed', order });
 });

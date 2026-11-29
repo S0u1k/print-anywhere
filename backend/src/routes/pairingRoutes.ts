@@ -68,7 +68,7 @@ function resolveOrCreateWorkspace(req: Request): { scopeId: string; isNewGuest: 
  * POST /api/pairing/sessions
  * Initiates a new bidirectional pairing session (creates QR payload & 8-digit manual code).
  */
-router.post('/sessions', (req: Request, res: Response) => {
+router.post('/sessions', async (req: Request, res: Response) => {
   try {
     const {
       initiatorDeviceId,
@@ -114,6 +114,7 @@ router.post('/sessions', (req: Request, res: Response) => {
     };
 
     store.createPairingSession(session);
+    await store.flushSync();
 
     const serverUrl = process.env.SERVER_URL || `${req.protocol}://${req.get('host')}`;
 
@@ -143,7 +144,7 @@ router.post('/sessions', (req: Request, res: Response) => {
 /**
  * Common claim handling logic
  */
-function handleClaim(
+async function handleClaim(
   session: PairingSession,
   body: any,
   res: Response
@@ -154,6 +155,7 @@ function handleClaim(
   if (now > session.expiresAt || session.status === 'EXPIRED') {
     session.status = 'EXPIRED';
     store.updatePairingSession(session.id, { status: 'EXPIRED' });
+    await store.flushSync();
     res.status(410).json({
       error: 'This pairing code has expired. Generate a new code on the other device.',
       code: 'PAIRING_CODE_EXPIRED',
@@ -166,6 +168,7 @@ function handleClaim(
   if (session.attempts > session.maxAttempts) {
     session.status = 'EXPIRED';
     store.updatePairingSession(session.id, { status: 'EXPIRED' });
+    await store.flushSync();
     res.status(429).json({
       error: 'Too many invalid attempts. Session terminated.',
       code: 'PAIRING_ATTEMPTS_EXCEEDED',
@@ -200,6 +203,7 @@ function handleClaim(
 
   if (!codeMatches && !qrMatches) {
     store.updatePairingSession(session.id, { attempts: session.attempts });
+    await store.flushSync();
     res.status(403).json({
       error: 'Invalid pairing code or QR token',
       code: 'PAIRING_CODE_INVALID',
@@ -233,10 +237,11 @@ function handleClaim(
     printerModel: body.printerModel || null,
   };
 
-  const updated = store.updatePairingSession(session.id, {
+  store.updatePairingSession(session.id, {
     status: 'CLAIMED',
     claimerDevice: claimer,
   });
+  await store.flushSync();
 
   // Notify initiator's live UI via WebSocket
   broadcastToPairingSession(session.id, 'pairing:claimed', {
@@ -270,7 +275,7 @@ router.post('/sessions/:id/claim', async (req: Request, res: Response) => {
     return;
   }
 
-  handleClaim(session, req.body, res);
+  await handleClaim(session, req.body, res);
 });
 
 /**
@@ -297,7 +302,7 @@ router.post('/code/claim', async (req: Request, res: Response) => {
     return;
   }
 
-  handleClaim(session, req.body, res);
+  await handleClaim(session, req.body, res);
 });
 
 /**
@@ -321,6 +326,7 @@ router.post('/sessions/:id/approve', async (req: Request, res: Response) => {
 
   if (approved === false) {
     store.updatePairingSession(sessionId, { status: 'CANCELLED' });
+    await store.flushSync();
     broadcastToPairingSession(sessionId, 'pairing:cancelled', {
       sessionId,
       reason: 'Pairing request was declined by the initiator device.',
@@ -332,49 +338,66 @@ router.post('/sessions/:id/approve', async (req: Request, res: Response) => {
   const scopeId = session.workspaceId || session.userId!;
   const isGuest = !!session.workspaceId;
 
-  // 1. Register Initiator Device
-  const initDev = store.upsertDevice({
-    id: session.initiatorDevice.deviceId,
-    userId: !isGuest ? scopeId : undefined,
-    workspaceId: isGuest ? scopeId : undefined,
-    name: session.initiatorDevice.name,
-    deviceType: session.initiatorDevice.deviceType,
-    gatewayType: session.initiatorDevice.gatewayType,
-    roles: [session.initiatorDevice.role],
-    isOnline: true,
-    isPrinterConnected: !!session.initiatorDevice.printerModel,
-    printerModel: session.initiatorDevice.printerModel ?? null,
-    printerVid: session.initiatorDevice.gatewayType ? '0x04A9' : null,
-    printerPid: session.initiatorDevice.gatewayType ? '0x176D' : null,
-    activeBackend: session.initiatorDevice.gatewayType === 'WINDOWS_HOST' ? 'Windows Canon Driver' : session.initiatorDevice.gatewayType === 'ANDROID_USB' ? 'CanonPixmaBackend' : 'Web Controller',
-    batteryPercent: 100,
-    osVersion: session.initiatorDevice.os,
-    lastSeenAt: Date.now(),
-    createdAt: Date.now(),
-    updatedAt: Date.now(),
-  });
+  const registerPairedDevice = (summary: DeviceSummary) => {
+    const dev = store.upsertDevice({
+      id: summary.deviceId,
+      userId: !isGuest ? scopeId : undefined,
+      workspaceId: isGuest ? scopeId : undefined,
+      name: summary.name,
+      deviceType: summary.deviceType,
+      gatewayType: summary.gatewayType,
+      roles: [summary.role],
+      isOnline: true,
+      isPrinterConnected: !!summary.printerModel || !!summary.gatewayType,
+      printerModel: summary.printerModel ?? (summary.gatewayType ? 'Canon PIXMA MG2570S' : null),
+      printerVid: summary.gatewayType ? '0x04A9' : null,
+      printerPid: summary.gatewayType ? '0x176D' : null,
+      activeBackend:
+        summary.gatewayType === 'WINDOWS_HOST'
+          ? 'Windows Canon Driver'
+          : summary.gatewayType === 'ANDROID_USB'
+          ? 'CanonPixmaBackend'
+          : 'Web Controller',
+      batteryPercent: 100,
+      osVersion: summary.os,
+      lastSeenAt: Date.now(),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
 
-  // 2. Register Claimer Device
-  const claimDev = store.upsertDevice({
-    id: session.claimerDevice.deviceId,
-    userId: !isGuest ? scopeId : undefined,
-    workspaceId: isGuest ? scopeId : undefined,
-    name: session.claimerDevice.name,
-    deviceType: session.claimerDevice.deviceType,
-    gatewayType: session.claimerDevice.gatewayType,
-    roles: [session.claimerDevice.role],
-    isOnline: true,
-    isPrinterConnected: !!session.claimerDevice.printerModel,
-    printerModel: session.claimerDevice.printerModel ?? null,
-    printerVid: session.claimerDevice.gatewayType ? '0x04A9' : null,
-    printerPid: session.claimerDevice.gatewayType ? '0x176D' : null,
-    activeBackend: session.claimerDevice.gatewayType === 'WINDOWS_HOST' ? 'Windows Canon Driver' : session.claimerDevice.gatewayType === 'ANDROID_USB' ? 'CanonPixmaBackend' : 'Web Controller',
-    batteryPercent: 100,
-    osVersion: session.claimerDevice.os,
-    lastSeenAt: Date.now(),
-    createdAt: Date.now(),
-    updatedAt: Date.now(),
-  });
+    if (summary.gatewayType) {
+      const isWin = summary.gatewayType === 'WINDOWS_HOST';
+      store.upsertPrinter({
+        id: `prn-${dev.id}`,
+        deviceId: dev.id,
+        userId: !isGuest ? scopeId : undefined,
+        workspaceId: isGuest ? scopeId : undefined,
+        name: summary.printerModel || (isWin ? 'Canon MG2500 series Printer' : 'Canon PIXMA MG2570S'),
+        manufacturer: 'Canon',
+        model: 'Canon PIXMA MG2570S',
+        gatewayType: summary.gatewayType,
+        connectionType: isWin ? 'USB' : 'USB_OTG',
+        driverIdentifier: isWin ? 'Canon MG2500 series Printer' : 'CanonPixmaBackend',
+        compatibilityStatus: 'COMPATIBLE',
+        isOnline: true,
+        status: 'READY',
+        lastSeenAt: Date.now(),
+        capabilities: {
+          color: true,
+          duplex: false,
+          dpi: [300, 600],
+          paperSizes: ['A4', 'LETTER'],
+        },
+        createdAt: Date.now(),
+      });
+    }
+
+    return dev;
+  };
+
+  // 1. Register Initiator & Claimer Devices (and auto-provision Gateway Printers)
+  const initDev = registerPairedDevice(session.initiatorDevice);
+  const claimDev = registerPairedDevice(session.claimerDevice);
 
   // 3. Bind to Guest Workspace if applicable
   if (isGuest) {
@@ -434,6 +457,7 @@ router.post('/sessions/:id/approve', async (req: Request, res: Response) => {
     claimerToken,
     workspaceId: scopeId,
   });
+  await store.flushSync();
 
   broadcastToPairingSession(sessionId, 'pairing:completed', {
     sessionId,
@@ -477,6 +501,7 @@ router.get('/sessions/:id/status', async (req: Request, res: Response) => {
   if (Date.now() > session.expiresAt && session.status === 'PENDING') {
     session.status = 'EXPIRED';
     store.updatePairingSession(sessionId, { status: 'EXPIRED' });
+    await store.flushSync();
   }
 
   res.json({
@@ -506,6 +531,7 @@ router.post('/sessions/:id/cancel', async (req: Request, res: Response) => {
   }
 
   store.updatePairingSession(sessionId, { status: 'CANCELLED' });
+  await store.flushSync();
   broadcastToPairingSession(sessionId, 'pairing:cancelled', {
     sessionId,
     reason: 'Pairing was cancelled by the user.',

@@ -17,7 +17,7 @@ const router = Router();
 const store = DataStore.getInstance();
 
 // 1. List stations for current authorized workspace
-router.get('/', requireSessionAuth, (req: AuthenticatedRequest, res: Response) => {
+router.get('/', requireSessionAuth, async (req: AuthenticatedRequest, res: Response) => {
   const scopeId = req.workspaceId!;
   let stations = store.findStationsByScope(scopeId);
 
@@ -25,6 +25,7 @@ router.get('/', requireSessionAuth, (req: AuthenticatedRequest, res: Response) =
   if (stations.length === 0) {
     const defaultPrinter = store.findPrintersByScope(scopeId)[0];
     const created = store.ensureDefaultStationForScope(scopeId, defaultPrinter?.id);
+    await store.flushSync();
     stations = [created];
   }
 
@@ -47,7 +48,7 @@ router.get('/', requireSessionAuth, (req: AuthenticatedRequest, res: Response) =
 });
 
 // 2. Create new station
-router.post('/', requireSessionAuth, (req: AuthenticatedRequest, res: Response) => {
+router.post('/', requireSessionAuth, async (req: AuthenticatedRequest, res: Response) => {
   const scopeId = req.workspaceId!;
   const { name, slug, pricing, defaultPrinterId, description, location, contactPhone } = req.body;
 
@@ -101,6 +102,7 @@ router.post('/', requireSessionAuth, (req: AuthenticatedRequest, res: Response) 
   };
 
   store.createStation(station);
+  await store.flushSync();
   res.status(201).json({ message: 'Station created successfully', station });
 });
 
@@ -126,7 +128,7 @@ router.get('/:id', requireSessionAuth, (req: AuthenticatedRequest, res: Response
 });
 
 // 4. Update station settings & pricing
-router.patch('/:id', requireSessionAuth, (req: AuthenticatedRequest, res: Response) => {
+router.patch('/:id', requireSessionAuth, async (req: AuthenticatedRequest, res: Response) => {
   const scopeId = req.workspaceId!;
   const stationId = String(req.params.id);
   const station = store.findStationById(stationId);
@@ -160,12 +162,13 @@ router.patch('/:id', requireSessionAuth, (req: AuthenticatedRequest, res: Respon
     ...(contactPhone !== undefined ? { contactPhone } : {}),
     ...(retentionHours ? { retentionHours: parseInt(retentionHours, 10) || 24 } : {}),
   });
+  await store.flushSync();
 
   res.json({ message: 'Station updated successfully', station: updated });
 });
 
 // 5. Regenerate Station QR & Token
-router.post('/:id/regenerate-qr', requireSessionAuth, (req: AuthenticatedRequest, res: Response) => {
+router.post('/:id/regenerate-qr', requireSessionAuth, async (req: AuthenticatedRequest, res: Response) => {
   const scopeId = req.workspaceId!;
   const stationId = String(req.params.id);
   const station = store.findStationById(stationId);
@@ -180,6 +183,7 @@ router.post('/:id/regenerate-qr', requireSessionAuth, (req: AuthenticatedRequest
   const updated = store.updateStation(station.id, {
     stationQrToken: newQrToken,
   });
+  await store.flushSync();
 
   res.json({
     message: 'Station QR identifier refreshed successfully. Previous QR posters must be replaced.',
@@ -188,7 +192,7 @@ router.post('/:id/regenerate-qr', requireSessionAuth, (req: AuthenticatedRequest
 });
 
 // 6. Toggle Station Active/Disabled
-router.post('/:id/toggle', requireSessionAuth, (req: AuthenticatedRequest, res: Response) => {
+router.post('/:id/toggle', requireSessionAuth, async (req: AuthenticatedRequest, res: Response) => {
   const scopeId = req.workspaceId!;
   const stationId = String(req.params.id);
   const station = store.findStationById(stationId);
@@ -201,6 +205,7 @@ router.post('/:id/toggle', requireSessionAuth, (req: AuthenticatedRequest, res: 
   const updated = store.updateStation(station.id, {
     isActive: !station.isActive,
   });
+  await store.flushSync();
 
   res.json({
     message: `Station is now ${updated?.isActive ? 'ACTIVE' : 'DISABLED'}`,
@@ -322,6 +327,7 @@ router.post('/:id/orders/:orderId/action', requireSessionAuth, async (req: Authe
       }
 
       store.updateOrderStatus(order.id, 'PRINTING', 'OPERATOR', `Print command dispatched to ${targetPrinter.name}`);
+      await store.flushSync();
       res.json({ message: `Dispatched ${order.items.length} file(s) to ${targetPrinter.name}`, order });
       return;
     }
@@ -383,30 +389,35 @@ router.post('/:id/orders/:orderId/action', requireSessionAuth, async (req: Authe
       store.createPrintJob(job);
       dispatchJobToDevice(job);
       store.updateOrderStatus(order.id, 'PRINTING', 'OPERATOR', `Printed single file: ${item.originalName}`);
+      await store.flushSync();
       res.json({ message: `Dispatched ${item.originalName} to printer`, order });
       return;
     }
 
     case 'MARK_PAID_COUNTER': {
       store.updateOrderPayment(order.id, 'PAID_COUNTER', 'OPERATOR', 'Cash payment accepted at counter');
+      await store.flushSync();
       res.json({ message: 'Order payment confirmed at counter', order });
       return;
     }
 
     case 'MARK_READY': {
       store.updateOrderStatus(order.id, 'READY_FOR_PICKUP', 'OPERATOR', 'Documents printed and ready at pickup counter');
+      await store.flushSync();
       res.json({ message: 'Order marked ready for pickup', order });
       return;
     }
 
     case 'MARK_COMPLETED': {
       store.updateOrderStatus(order.id, 'COMPLETED', 'OPERATOR', 'Order collected by customer');
+      await store.flushSync();
       res.json({ message: 'Order marked completed', order });
       return;
     }
 
     case 'CANCEL': {
       store.updateOrderStatus(order.id, 'CANCELLED', 'OPERATOR', 'Order cancelled by station operator');
+      await store.flushSync();
       res.json({ message: 'Order cancelled', order });
       return;
     }

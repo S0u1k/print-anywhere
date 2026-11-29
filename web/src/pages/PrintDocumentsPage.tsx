@@ -1,19 +1,24 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Device, Printer as PrinterType } from '../types';
 import { api } from '../services/api';
+import { useAuth } from '../context/AuthContext';
+import {
+  isImageFile,
+  isSupportedPrintFile,
+  prepareFileForUpload,
+  MAX_RELAY_FILE_SIZE_BYTES,
+  MAX_RELAY_FILE_SIZE_MB,
+} from '../utils/documentFileUtils';
 import {
   UploadCloud,
   FileText,
-  Sliders,
-  CheckCircle2,
+  Image as ImageIcon,
   AlertCircle,
   Smartphone,
   Laptop,
-  Layers,
   ArrowRight,
   ShieldCheck,
   Printer,
-  Radio,
 } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
@@ -38,8 +43,11 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
   onOpenPairing,
 }) => {
   const toast = useToast();
+  const { deviceId: myDeviceId } = useAuth();
   const [file, setFile] = useState<File | null>(null);
-  
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [preparingFile, setPreparingFile] = useState<boolean>(false);
+
   // Destination selection can be a printer or a device
   const [selectedDestinationId, setSelectedDestinationId] = useState<string>('');
 
@@ -55,20 +63,32 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
 
   const preferredMode = (localStorage.getItem('pocketprint_preferred_mode') as any) || 'mode_a';
 
-  const MAX_FILE_SIZE_MB = 4.5;
-  const MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
+  useEffect(() => {
+    return () => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    };
+  }, [previewUrl]);
+
+  // Devices not already represented by a registered printer entry
+  const printerDeviceIds = new Set(printers.map((p) => p.deviceId));
+  const extraDevices = devices.filter((d) => !printerDeviceIds.has(d.id));
 
   // Check if current selectedDestinationId is valid against live printers or devices
   const isSelectedDestinationValid =
     (selectedDestinationId.startsWith('printer:') && printers.some((p) => `printer:${p.id}` === selectedDestinationId)) ||
     (selectedDestinationId.startsWith('device:') && devices.some((d) => `device:${d.id}` === selectedDestinationId));
 
-  // Auto-select valid destination prioritizing user's active gateway mode
-  React.useEffect(() => {
+  // Auto-select valid destination prioritizing remote paired devices & active gateway mode
+  useEffect(() => {
     if (!isSelectedDestinationValid) {
+      const remotePrinters = printers.filter((p) => p.deviceId !== myDeviceId);
+      const remoteDevices = devices.filter((d) => d.id !== myDeviceId);
+
       if (preferredMode === 'mode_b') {
-        const androidPrn = printers.find((p) => p.gatewayType === 'ANDROID_USB');
-        const androidDev = devices.find((d) => d.gatewayType === 'ANDROID_USB' || (!d.gatewayType && !d.name.includes('Windows')));
+        const androidPrn = remotePrinters.find((p) => p.gatewayType === 'ANDROID_USB') || printers.find((p) => p.gatewayType === 'ANDROID_USB');
+        const androidDev =
+          remoteDevices.find((d) => d.gatewayType === 'ANDROID_USB' || d.roles?.includes('ANDROID_GATEWAY')) ||
+          devices.find((d) => d.gatewayType === 'ANDROID_USB' || d.roles?.includes('ANDROID_GATEWAY'));
         if (androidPrn) {
           setSelectedDestinationId(`printer:${androidPrn.id}`);
           return;
@@ -76,9 +96,11 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
           setSelectedDestinationId(`device:${androidDev.id}`);
           return;
         }
-      } else {
-        const winPrn = printers.find((p) => p.gatewayType === 'WINDOWS_HOST');
-        const winDev = devices.find((d) => d.gatewayType === 'WINDOWS_HOST' || d.name.includes('Windows'));
+      } else if (preferredMode === 'mode_a') {
+        const winPrn = remotePrinters.find((p) => p.gatewayType === 'WINDOWS_HOST') || printers.find((p) => p.gatewayType === 'WINDOWS_HOST');
+        const winDev =
+          remoteDevices.find((d) => d.gatewayType === 'WINDOWS_HOST' || d.roles?.includes('WINDOWS_GATEWAY')) ||
+          devices.find((d) => d.gatewayType === 'WINDOWS_HOST' || d.roles?.includes('WINDOWS_GATEWAY'));
         if (winPrn) {
           setSelectedDestinationId(`printer:${winPrn.id}`);
           return;
@@ -88,7 +110,11 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
         }
       }
 
-      if (printers.length > 0) {
+      if (remotePrinters.length > 0) {
+        setSelectedDestinationId(`printer:${remotePrinters[0].id}`);
+      } else if (remoteDevices.length > 0) {
+        setSelectedDestinationId(`device:${remoteDevices[0].id}`);
+      } else if (printers.length > 0) {
         setSelectedDestinationId(`printer:${printers[0].id}`);
       } else if (devices.length > 0) {
         setSelectedDestinationId(`device:${devices[0].id}`);
@@ -96,14 +122,12 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
         setSelectedDestinationId('');
       }
     }
-  }, [printers, devices, isSelectedDestinationValid, preferredMode]);
+  }, [printers, devices, myDeviceId, isSelectedDestinationValid, preferredMode]);
 
   // Resolve target details
   let targetName = 'No destination selected';
   let targetGatewayType = 'UNKNOWN';
-  let targetConnection = 'USB';
   let targetDriver = 'Default Driver';
-  let isTargetOnline = false;
 
   if (selectedDestinationId.startsWith('printer:')) {
     const pId = selectedDestinationId.replace('printer:', '');
@@ -111,62 +135,87 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
     if (p) {
       targetName = p.name;
       targetGatewayType = p.gatewayType;
-      targetConnection = p.connectionType;
       targetDriver = p.driverIdentifier;
-      isTargetOnline = p.isOnline;
     }
   } else if (selectedDestinationId.startsWith('device:')) {
     const dId = selectedDestinationId.replace('device:', '');
     const d = devices.find((dev) => dev.id === dId);
     if (d) {
       targetName = d.name;
-      targetGatewayType = d.gatewayType || (d.name.includes('Windows') ? 'WINDOWS_HOST' : 'ANDROID_USB');
-      targetConnection = targetGatewayType === 'WINDOWS_HOST' ? 'USB' : 'USB_OTG';
+      targetGatewayType =
+        d.gatewayType ||
+        (d.roles?.includes('WINDOWS_GATEWAY')
+          ? 'WINDOWS_HOST'
+          : d.roles?.includes('ANDROID_GATEWAY')
+          ? 'ANDROID_USB'
+          : d.deviceType === 'LAPTOP' || d.deviceType === 'DESKTOP'
+          ? 'WINDOWS_HOST'
+          : 'ANDROID_USB');
       targetDriver = d.activeBackend;
-      isTargetOnline = d.isOnline;
     }
   }
 
   const hasValidDestination =
     isSelectedDestinationValid && targetName !== 'No destination selected' && selectedDestinationId !== '';
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files[0]) {
-      const selected = e.target.files[0];
-      if (selected.type !== 'application/pdf' && !selected.name.toLowerCase().endsWith('.pdf')) {
-        toast.error('Please select a valid PDF file (.pdf)', 'Invalid File Type');
-        return;
-      }
-      if (selected.size > MAX_FILE_SIZE_BYTES) {
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!e.target.files || !e.target.files[0]) return;
+    const selected = e.target.files[0];
+
+    if (!isSupportedPrintFile(selected)) {
+      toast.error('Please select a PDF document or Photo (JPG, PNG, WEBP).', 'Invalid File Type');
+      return;
+    }
+
+    setPreparingFile(true);
+    try {
+      const prepared = await prepareFileForUpload(selected);
+      const finalFile = prepared.file;
+
+      if (finalFile.size > MAX_RELAY_FILE_SIZE_BYTES) {
         toast.error(
-          `File size (${(selected.size / (1024 * 1024)).toFixed(2)} MB) exceeds Cloud Relay payload limit (${MAX_FILE_SIZE_MB} MB on Vercel). Please select a PDF document under 4.5 MB.`,
+          `File size (${(finalFile.size / (1024 * 1024)).toFixed(2)} MB) exceeds Cloud Relay payload limit (${MAX_RELAY_FILE_SIZE_MB} MB on Vercel). Please select a smaller document.`,
           'File Size Limit Exceeded'
         );
         e.target.value = '';
         setFile(null);
+        setPreviewUrl(null);
         return;
       }
-      setFile(selected);
-      toast.info(`Loaded "${selected.name}" (${(selected.size / (1024 * 1024)).toFixed(2)} MB)`, 'File Ready');
+
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      setPreviewUrl(isImageFile(finalFile) ? URL.createObjectURL(finalFile) : null);
+      setFile(finalFile);
+
+      if (prepared.compressed) {
+        toast.success(
+          `Optimized photo from ${(prepared.originalSize / (1024 * 1024)).toFixed(2)} MB to ${(finalFile.size / (1024 * 1024)).toFixed(2)} MB`,
+          'Photo Ready'
+        );
+      } else {
+        toast.info(`Loaded "${finalFile.name}" (${(finalFile.size / (1024 * 1024)).toFixed(2)} MB)`, 'File Ready');
+      }
+    } finally {
+      setPreparingFile(false);
     }
   };
 
   const handleOpenConfirm = (e: React.FormEvent) => {
     e.preventDefault();
     if (!file) {
-      toast.warning('Please select a PDF document first', 'Missing File');
+      toast.warning('Please select a PDF document or photo first', 'Missing File');
       return;
     }
-    if (file.size > MAX_FILE_SIZE_BYTES) {
+    if (file.size > MAX_RELAY_FILE_SIZE_BYTES) {
       toast.error(
-        `File size (${(file.size / (1024 * 1024)).toFixed(2)} MB) exceeds Cloud Relay limit (${MAX_FILE_SIZE_MB} MB).`,
+        `File size (${(file.size / (1024 * 1024)).toFixed(2)} MB) exceeds Cloud Relay limit (${MAX_RELAY_FILE_SIZE_MB} MB).`,
         'File Too Large'
       );
       return;
     }
     if (!hasValidDestination) {
       toast.warning(
-        'No destination gateway or printer connected. Please connect your Android phone or Windows laptop gateway first.',
+        'No destination gateway or paired device connected. Pair your laptop or phone first.',
         'No Destination Connected'
       );
       return;
@@ -176,7 +225,7 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
 
   const executePrint = async () => {
     if (!file || !hasValidDestination) {
-      toast.warning('Cannot dispatch: No active destination gateway/printer selected', 'Destination Required');
+      toast.warning('Cannot dispatch: No active destination gateway/device selected', 'Destination Required');
       return;
     }
 
@@ -202,10 +251,11 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
 
     try {
       const res = await api.uploadPrintJob(formData);
-      const gwLabel = res.job.gatewayType === 'WINDOWS_HOST' ? 'Windows Laptop Agent' : 'Android Phone Gateway';
-      toast.success(`Job dispatched to ${gwLabel}! Job ID: ${res.job.id}`, 'Print Started');
+      toast.success(`Sent "${file.name}" to ${targetName}! Job ID: ${res.job.id}`, 'Document Dispatched');
       setShowConfirmModal(false);
       setFile(null);
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      setPreviewUrl(null);
       onJobCreated();
       onNavigateToQueue();
     } catch (err: any) {
@@ -219,9 +269,9 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
     <div className="max-w-4xl mx-auto space-y-6 animate-fadeIn">
       {/* Top Banner */}
       <div>
-        <h1 className="text-xl font-bold text-white tracking-tight">Print Document (PDF)</h1>
+        <h1 className="text-xl font-bold text-white tracking-tight">Send & Print Document / Photo</h1>
         <p className="text-xs text-gray-400 mt-0.5">
-          Send a PDF document from any device through Cloud Relay to your Windows Laptop or Android Phone gateway.
+          Send a PDF document or photo (JPG, PNG, WEBP) through Cloud Relay to your paired Windows Laptop or Android Phone.
         </p>
       </div>
 
@@ -231,26 +281,42 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
               <span className="w-5 h-5 rounded-full bg-blue-600 text-white text-xs flex items-center justify-center font-bold">1</span>
-              <span>Select PDF Document</span>
+              <span>Select PDF Document or Photo</span>
             </CardTitle>
-            <CardDescription>Upload a standard PDF document for remote printing</CardDescription>
+            <CardDescription>Supports PDF files and JPG, PNG, or WEBP photos (large photos optimize automatically)</CardDescription>
           </CardHeader>
           <CardContent>
             <div className="border-2 border-dashed border-gray-700/80 rounded-xl p-8 text-center hover:border-blue-500 transition-colors bg-[#162032]/30">
               <input
                 type="file"
-                accept="application/pdf"
+                accept="application/pdf,image/jpeg,image/png,image/webp,.pdf,.jpg,.jpeg,.png,.webp"
                 id="pdf-input"
                 className="hidden"
                 onChange={handleFileChange}
               />
               <label htmlFor="pdf-input" className="cursor-pointer block">
-                <UploadCloud className="w-10 h-10 text-gray-400 mx-auto mb-3" />
-                {file ? (
+                {preparingFile ? (
                   <div>
+                    <UploadCloud className="w-10 h-10 text-blue-400 mx-auto mb-3 animate-pulse" />
+                    <span className="text-sm font-semibold text-white block">Preparing file for transfer...</span>
+                  </div>
+                ) : file ? (
+                  <div className="flex flex-col items-center">
+                    {previewUrl ? (
+                      <img
+                        src={previewUrl}
+                        alt={file.name}
+                        className="max-h-40 rounded-lg border border-gray-700 mb-3 object-contain shadow-md"
+                      />
+                    ) : (
+                      <FileText className="w-10 h-10 text-blue-400 mx-auto mb-3" />
+                    )}
                     <div className="text-sm font-bold text-blue-400">{file.name}</div>
-                    <div className="text-xs text-gray-400 mt-1">
-                      {(file.size / (1024 * 1024)).toFixed(2)} MB • Verified PDF document
+                    <div className="text-xs text-gray-400 mt-1 flex items-center gap-1.5">
+                      {isImageFile(file) ? <ImageIcon className="w-3.5 h-3.5 text-emerald-400" /> : <FileText className="w-3.5 h-3.5 text-blue-400" />}
+                      <span>
+                        {(file.size / (1024 * 1024)).toFixed(2)} MB • Verified {isImageFile(file) ? 'Photo' : 'PDF Document'}
+                      </span>
                     </div>
                     <span className="inline-block mt-3 px-3 py-1 rounded-md bg-[#1F2937] text-xs text-gray-300 hover:bg-gray-700 transition-colors">
                       Change File
@@ -258,8 +324,9 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
                   </div>
                 ) : (
                   <div>
-                    <span className="text-sm font-semibold text-white block">Drop PDF here or click to browse</span>
-                    <span className="text-xs text-gray-400 block mt-1">PDF documents up to 4.5 MB supported</span>
+                    <UploadCloud className="w-10 h-10 text-gray-400 mx-auto mb-3" />
+                    <span className="text-sm font-semibold text-white block">Drop PDF or Photo here, or click to browse</span>
+                    <span className="text-xs text-gray-400 block mt-1">PDF, JPG, PNG, WEBP • Up to {MAX_RELAY_FILE_SIZE_MB} MB</span>
                   </div>
                 )}
               </label>
@@ -267,24 +334,24 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
           </CardContent>
         </Card>
 
-        {/* Step 2: Destination Gateway & Printer */}
+        {/* Step 2: Destination Gateway & Paired Device */}
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
               <span className="w-5 h-5 rounded-full bg-blue-600 text-white text-xs flex items-center justify-center font-bold">2</span>
-              <span>Select Destination Gateway & Printer</span>
+              <span>Select Receiving Device / Printer</span>
             </CardTitle>
-            <CardDescription>Choose whether the physical printer is hosted by your Windows Laptop or Android Phone</CardDescription>
+            <CardDescription>Choose the paired laptop, Android phone, or physical printer to receive this file</CardDescription>
           </CardHeader>
           <CardContent>
             {printers.length === 0 && devices.length === 0 ? (
               <div className="p-4 rounded-xl bg-amber-950/40 border border-amber-900/60 text-xs text-amber-300 space-y-2.5">
                 <div className="flex items-center gap-2 font-bold">
                   <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span>No Gateway or Printer Detected in Current Workspace</span>
+                  <span>No Gateway or Paired Device Detected in Current Workspace</span>
                 </div>
                 <p className="text-gray-300 leading-relaxed">
-                  To send prints, connect your Canon PIXMA MG2570S using either Mode A (run the Windows Laptop Agent) or Mode B (connect via USB OTG to the Android PocketPrint app).
+                  Pair your laptop and phone via QR Code or 8-digit PIN, or connect your Canon PIXMA MG2570S gateway first.
                 </p>
                 {onOpenPairing && (
                   <div className="pt-1">
@@ -295,17 +362,18 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
                       onClick={onOpenPairing}
                       className="border-amber-500/40 text-amber-300 hover:bg-amber-500/10"
                     >
-                      Connect Gateway via QR or 8-Digit PIN
+                      Connect Device via QR or 8-Digit PIN
                     </Button>
                   </div>
                 )}
               </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {/* Available Printers */}
+                {/* Registered Printers */}
                 {printers.map((p) => {
                   const isSelected = selectedDestinationId === `printer:${p.id}`;
                   const isWindows = p.gatewayType === 'WINDOWS_HOST';
+                  const isSelf = p.deviceId === myDeviceId;
                   return (
                     <div
                       key={p.id}
@@ -319,11 +387,12 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
                       }`}
                     >
                       <div className="flex items-center justify-between mb-1.5">
-                        <div className="flex items-center gap-2">
-                          {isWindows ? <Laptop className="w-4 h-4 text-sky-400" /> : <Smartphone className="w-4 h-4 text-emerald-400" />}
-                          <span className="font-bold text-sm text-white">{p.name}</span>
+                        <div className="flex items-center gap-2 min-w-0">
+                          {isWindows ? <Laptop className="w-4 h-4 text-sky-400 shrink-0" /> : <Smartphone className="w-4 h-4 text-emerald-400 shrink-0" />}
+                          <span className="font-bold text-sm text-white truncate">{p.name}</span>
+                          {isSelf && <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-800 text-gray-300">(This Device)</span>}
                         </div>
-                        <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${p.isOnline ? 'bg-emerald-950 text-emerald-400' : 'bg-red-950 text-red-400'}`}>
+                        <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold shrink-0 ${p.isOnline ? 'bg-emerald-950 text-emerald-400' : 'bg-red-950 text-red-400'}`}>
                           {p.isOnline ? 'ONLINE' : 'OFFLINE'}
                         </span>
                       </div>
@@ -337,39 +406,40 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
                   );
                 })}
 
-                {/* Devices fallback if no printer entries */}
-                {printers.length === 0 &&
-                  devices.map((dev) => {
-                    const isSelected = selectedDestinationId === `device:${dev.id}`;
-                    const isWindows = dev.gatewayType === 'WINDOWS_HOST' || dev.name.includes('Windows');
-                    return (
-                      <div
-                        key={dev.id}
-                        onClick={() => setSelectedDestinationId(`device:${dev.id}`)}
-                        className={`p-4 rounded-xl border cursor-pointer transition-all ${
-                          isSelected
-                            ? 'border-blue-500 bg-blue-950/30 shadow-md ring-1 ring-blue-500'
-                            : 'border-gray-800 bg-[#162032]/40 hover:border-gray-700'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between mb-1.5">
-                          <div className="flex items-center gap-2">
-                            {isWindows ? <Laptop className="w-4 h-4 text-sky-400" /> : <Smartphone className="w-4 h-4 text-emerald-400" />}
-                            <span className="font-bold text-sm text-white">{dev.name}</span>
-                          </div>
-                          <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${dev.isOnline ? 'bg-emerald-950 text-emerald-400' : 'bg-red-950 text-red-400'}`}>
-                            {dev.isOnline ? 'ONLINE' : 'OFFLINE'}
-                          </span>
+                {/* Additional Paired Devices without standalone Printer entries */}
+                {extraDevices.map((dev) => {
+                  const isSelected = selectedDestinationId === `device:${dev.id}`;
+                  const isLaptop = dev.gatewayType === 'WINDOWS_HOST' || dev.roles?.includes('WINDOWS_GATEWAY') || dev.deviceType === 'LAPTOP' || dev.deviceType === 'DESKTOP';
+                  const isSelf = dev.id === myDeviceId;
+                  return (
+                    <div
+                      key={dev.id}
+                      onClick={() => setSelectedDestinationId(`device:${dev.id}`)}
+                      className={`p-4 rounded-xl border cursor-pointer transition-all ${
+                        isSelected
+                          ? 'border-blue-500 bg-blue-950/30 shadow-md ring-1 ring-blue-500'
+                          : 'border-gray-800 bg-[#162032]/40 hover:border-gray-700'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between mb-1.5">
+                        <div className="flex items-center gap-2 min-w-0">
+                          {isLaptop ? <Laptop className="w-4 h-4 text-sky-400 shrink-0" /> : <Smartphone className="w-4 h-4 text-emerald-400 shrink-0" />}
+                          <span className="font-bold text-sm text-white truncate">{dev.name}</span>
+                          {isSelf && <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-800 text-gray-300">(This Device)</span>}
                         </div>
-                        <div className="text-xs text-gray-300 mt-1">
-                          Printer: <span className="text-white font-medium">{dev.printerModel || 'Canon PIXMA MG2570S'}</span>
-                        </div>
-                        <div className="text-[11px] text-gray-400 mt-0.5">
-                          Backend: <span className="text-gray-300">{dev.activeBackend}</span>
-                        </div>
+                        <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold shrink-0 ${dev.isOnline ? 'bg-emerald-950 text-emerald-400' : 'bg-red-950 text-red-400'}`}>
+                          {dev.isOnline ? 'ONLINE' : 'OFFLINE'}
+                        </span>
                       </div>
-                    );
-                  })}
+                      <div className="text-xs text-gray-300 mt-1">
+                        Role: <span className="text-white font-medium">{dev.printerModel || dev.roles?.[0] || 'Paired Receiver'}</span>
+                      </div>
+                      <div className="text-[11px] text-gray-400 mt-0.5">
+                        Backend: <span className="text-gray-300">{dev.activeBackend}</span>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </CardContent>
@@ -449,14 +519,14 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
             variant="primary"
             size="lg"
             className="w-full sm:w-auto px-8"
-            disabled={!file || !hasValidDestination || file.size > MAX_FILE_SIZE_BYTES}
+            disabled={!file || !hasValidDestination || preparingFile || file.size > MAX_RELAY_FILE_SIZE_BYTES}
             rightIcon={<ArrowRight className="w-4 h-4" />}
           >
             {!hasValidDestination
-              ? 'Connect Gateway / Printer First'
+              ? 'Connect Device / Printer First'
               : !file
-              ? 'Select a PDF Document'
-              : 'Review & Send Print Job'}
+              ? 'Select a PDF or Photo'
+              : 'Review & Send to Device'}
           </Button>
         </div>
       </form>
@@ -465,15 +535,15 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
       <Modal
         isOpen={showConfirmModal}
         onClose={() => setShowConfirmModal(false)}
-        title="Confirm Print Command"
-        description="Verify your document specifications and target hardware"
+        title="Confirm Print / Transfer Command"
+        description="Verify your file specifications and target receiving device"
       >
         <div className="space-y-4">
           {!hasValidDestination && (
             <div className="p-3 rounded-lg bg-amber-950/40 border border-amber-800/80 text-xs text-amber-300 flex items-start gap-2">
               <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5 text-amber-400" />
               <span>
-                No active printer or gateway is connected to receive this job. Please pair your Android phone or Windows laptop first.
+                No active printer or paired device is connected to receive this file. Please pair your Android phone or Windows laptop first.
               </span>
             </div>
           )}
@@ -496,7 +566,7 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
             <div className="flex justify-between">
               <span className="text-gray-400">Gateway Mode:</span>
               <span className="font-semibold text-white">
-                {targetGatewayType === 'WINDOWS_HOST' ? 'Mode A: Windows Laptop' : 'Mode B: Android Phone'}
+                {targetGatewayType === 'WINDOWS_HOST' ? 'Mode A: Windows Laptop' : 'Mode B: Android / Paired Device'}
               </span>
             </div>
             <div className="flex justify-between">
@@ -514,7 +584,7 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
           <div className="p-3 rounded-lg bg-blue-950/30 border border-blue-900/60 text-[11px] text-blue-300 flex items-start gap-2">
             <ShieldCheck className="w-4 h-4 flex-shrink-0 mt-0.5 text-blue-400" />
             <span>
-              Document will be securely routed over Cloud Relay to your selected gateway. Status updates will stream live to your screen.
+              Document will be securely routed over Cloud Relay to your selected device so it can be viewed, downloaded, or printed immediately.
             </span>
           </div>
 
@@ -526,10 +596,10 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
               variant="primary"
               onClick={executePrint}
               isLoading={loading}
-              disabled={loading || !hasValidDestination || !file || file.size > MAX_FILE_SIZE_BYTES}
+              disabled={loading || !hasValidDestination || !file || file.size > MAX_RELAY_FILE_SIZE_BYTES}
               leftIcon={<Printer className="w-4 h-4" />}
             >
-              Confirm & Dispatch
+              Confirm & Send
             </Button>
           </div>
         </div>

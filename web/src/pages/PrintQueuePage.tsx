@@ -1,43 +1,65 @@
-import React, { useState } from 'react';
-import { PrintJob } from '../types';
+import React, { useState, useEffect } from 'react';
+import { Device, PrintJob } from '../types';
 import { StatusBadge } from '../components/StatusBadge';
 import { api } from '../services/api';
+import { useAuth } from '../context/AuthContext';
+import { isImageFile } from '../utils/documentFileUtils';
 import {
   ListOrdered,
   FileText,
-  Clock,
+  Image as ImageIcon,
   XCircle,
   RefreshCw,
-  Cpu,
   Printer,
-  Radio,
   Laptop,
   Smartphone,
+  Eye,
+  Download,
+  CheckCircle2,
+  Inbox,
 } from 'lucide-react';
-import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '../components/ui/Card';
+import { Card } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
 import { EmptyState } from '../components/ui/EmptyState';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
+import { Modal } from '../components/ui/Modal';
 import { useToast } from '../components/ui/Toast';
 
 export interface PrintQueuePageProps {
   jobs: PrintJob[];
+  devices?: Device[];
   onRefresh: () => void;
   onNavigateToPrint?: () => void;
 }
 
 export const PrintQueuePage: React.FC<PrintQueuePageProps> = ({
   jobs,
+  devices = [],
   onRefresh,
   onNavigateToPrint,
 }) => {
   const toast = useToast();
+  const { deviceId: myDeviceId } = useAuth();
   const [jobToCancel, setJobToCancel] = useState<PrintJob | null>(null);
   const [isCancelling, setIsCancelling] = useState<boolean>(false);
+  const [busyJobId, setBusyJobId] = useState<string | null>(null);
+
+  // Preview Modal state
+  const [previewJob, setPreviewJob] = useState<PrintJob | null>(null);
+  const [previewObjectUrl, setPreviewObjectUrl] = useState<string | null>(null);
+  const [previewMimeType, setPreviewMimeType] = useState<string>('');
+
+  useEffect(() => {
+    return () => {
+      if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+    };
+  }, [previewObjectUrl]);
 
   const activeQueue = jobs.filter(
     (j) => !['COMPLETED', 'SIMULATED_COMPLETED', 'FAILED', 'CANCELLED'].includes(j.status)
   );
+
+  const deviceNameMap = new Map(devices.map((d) => [d.id, d.name]));
 
   const handleConfirmCancel = async () => {
     if (!jobToCancel) return;
@@ -54,19 +76,151 @@ export const PrintQueuePage: React.FC<PrintQueuePageProps> = ({
     }
   };
 
+  const handlePreviewFile = async (job: PrintJob) => {
+    setBusyJobId(job.id);
+    try {
+      const { blob, mimeType } = await api.fetchJobFileBlob(job.id, false);
+      if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+      const url = URL.createObjectURL(blob);
+      setPreviewObjectUrl(url);
+      setPreviewMimeType(mimeType);
+      setPreviewJob(job);
+
+      if (['QUEUED', 'DISPATCHED', 'SENT_TO_DEVICE'].includes(job.status)) {
+        api.updateJobStatus(job.id, 'RECEIVED_BY_GATEWAY', 25, 'Opened on receiving device').then(onRefresh).catch(() => {});
+      }
+    } catch (err: any) {
+      toast.error(err.message || 'Failed to load document preview', 'Preview Error');
+    } finally {
+      setBusyJobId(null);
+    }
+  };
+
+  const handleDownloadFile = async (job: PrintJob) => {
+    setBusyJobId(job.id);
+    try {
+      const { blob } = await api.fetchJobFileBlob(job.id, true);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = job.originalName || job.fileName || 'document';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+
+      toast.success(`Downloaded "${job.originalName}"`, 'File Saved');
+      if (['QUEUED', 'DISPATCHED', 'SENT_TO_DEVICE'].includes(job.status)) {
+        api.updateJobStatus(job.id, 'RECEIVED_BY_GATEWAY', 35, 'Downloaded by paired device').then(onRefresh).catch(() => {});
+      }
+    } catch (err: any) {
+      toast.error(err.message || 'Failed to download document', 'Download Error');
+    } finally {
+      setBusyJobId(null);
+    }
+  };
+
+  const handleBrowserPrint = async (job: PrintJob) => {
+    setBusyJobId(job.id);
+    try {
+      const { blob, mimeType } = await api.fetchJobFileBlob(job.id, false);
+      const blobUrl = URL.createObjectURL(blob);
+      const isImg = mimeType.startsWith('image/') || isImageFile({ name: job.originalName, type: mimeType });
+
+      await api.updateJobStatus(job.id, 'PRINTING', 75, 'Print dialog opened on receiving device').catch(() => {});
+      onRefresh();
+
+      if (isImg) {
+        const iframe = document.createElement('iframe');
+        iframe.style.position = 'fixed';
+        iframe.style.right = '0';
+        iframe.style.bottom = '0';
+        iframe.style.width = '0';
+        iframe.style.height = '0';
+        iframe.style.border = '0';
+        document.body.appendChild(iframe);
+
+        const doc = iframe.contentWindow?.document;
+        if (doc) {
+          doc.open();
+          doc.write(`
+            <!DOCTYPE html>
+            <html>
+              <head>
+                <title>${job.originalName}</title>
+                <style>
+                  @page { size: auto; margin: 10mm; }
+                  body { margin: 0; display: flex; align-items: center; justify-content: center; min-height: 100vh; }
+                  img { max-width: 100%; max-height: 98vh; object-fit: contain; }
+                </style>
+              </head>
+              <body>
+                <img src="${blobUrl}" onload="window.focus(); window.print();" />
+              </body>
+            </html>
+          `);
+          doc.close();
+          setTimeout(() => {
+            try {
+              document.body.removeChild(iframe);
+            } catch {}
+            URL.revokeObjectURL(blobUrl);
+          }, 60000);
+        }
+      } else {
+        const win = window.open(blobUrl, '_blank');
+        if (win) {
+          win.addEventListener('load', () => {
+            try {
+              win.focus();
+              win.print();
+            } catch {}
+          });
+        } else {
+          // Popup blocked fallback: open inside preview modal
+          if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+          setPreviewObjectUrl(blobUrl);
+          setPreviewMimeType(mimeType);
+          setPreviewJob(job);
+          toast.info('Use the print button inside the viewer to print PDF', 'Viewer Opened');
+        }
+      }
+    } catch (err: any) {
+      toast.error(err.message || 'Unable to prepare print document', 'Print Error');
+    } finally {
+      setBusyJobId(null);
+    }
+  };
+
+  const handleMarkCompleted = async (job: PrintJob) => {
+    setBusyJobId(job.id);
+    try {
+      await api.updateJobStatus(job.id, 'COMPLETED', 100, 'Confirmed received and completed on destination device');
+      toast.success(`"${job.originalName}" marked as completed!`, 'Completed');
+      if (previewJob?.id === job.id) {
+        setPreviewJob(null);
+      }
+      onRefresh();
+    } catch (err: any) {
+      toast.error(err.message || 'Failed to update job status', 'Error');
+    } finally {
+      setBusyJobId(null);
+    }
+  };
+
   const getStatusDescription = (job: PrintJob) => {
     const isWindows = job.gatewayType === 'WINDOWS_HOST';
     switch (job.status) {
       case 'QUEUED':
-        return 'Job queued in Cloud Relay, awaiting gateway connection...';
+        return 'Ready in Cloud Relay for receiving device...';
       case 'DISPATCHED':
       case 'SENT_TO_DEVICE':
-        return isWindows ? 'Dispatched to Windows Laptop Print Agent...' : 'Dispatched to Android Phone Gateway...';
+        return isWindows ? 'Dispatched to Windows Laptop...' : 'Dispatched to Paired Phone / Gateway...';
       case 'RECEIVED_BY_GATEWAY':
       case 'RECEIVED_BY_DEVICE':
-        return isWindows ? 'PDF downloaded by Windows Laptop Agent' : 'PDF received by Android Gateway phone';
+        return 'File received by destination device (ready to view/print)';
       case 'VALIDATING':
-        return 'Validating PDF document & verifying printer readiness...';
+        return 'Validating document & verifying printer readiness...';
       case 'SUBMITTED_TO_PRINTER':
         return isWindows ? 'Submitted to Canon Windows Driver on USB001' : 'Preparing Canon BJL job sequence';
       case 'SPOOLING':
@@ -74,12 +228,12 @@ export const PrintQueuePage: React.FC<PrintQueuePageProps> = ({
       case 'RENDERING':
         return 'Android PdfRenderer generating 300/600 DPI bitmap swaths...';
       case 'PRINTING':
-        return isWindows ? 'Windows Spooler transmitting swaths to Canon printer...' : 'USB Bulk OUT streaming Canon BJRaster3 swaths...';
+        return 'Printing in progress on destination device...';
       case 'DATA_ACCEPTED':
       case 'SPOOLER_COMPLETED':
         return 'All document bytes accepted by Canon PIXMA MG2570S';
       default:
-        return 'Processing print job...';
+        return 'Processing transfer / print job...';
     }
   };
 
@@ -88,9 +242,9 @@ export const PrintQueuePage: React.FC<PrintQueuePageProps> = ({
       {/* Top Banner */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-2 border-b border-gray-800">
         <div>
-          <h1 className="text-xl font-bold text-white tracking-tight">Active Print Queue</h1>
+          <h1 className="text-xl font-bold text-white tracking-tight">Active Queue & Received Files</h1>
           <p className="text-xs text-gray-400 mt-0.5">
-            Real-time multi-gateway pipeline monitoring across Windows Laptop and Android Phone gateways.
+            Real-time cross-device delivery queue. View, download, or print incoming PDFs and photos from paired devices.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -111,31 +265,49 @@ export const PrintQueuePage: React.FC<PrintQueuePageProps> = ({
       {activeQueue.length === 0 ? (
         <EmptyState
           icon={<ListOrdered className="w-8 h-8" />}
-          title="Print Queue is Empty"
-          description="All submitted print jobs have finished processing. Submit a new document from the Print Documents tab."
-          actionLabel={onNavigateToPrint ? 'Print Document' : undefined}
+          title="Print & Transfer Queue is Empty"
+          description="Send a PDF document or photo from a paired device and it will appear here instantaneously for preview, download, or printing."
+          actionLabel={onNavigateToPrint ? 'Send / Print Document' : undefined}
           onAction={onNavigateToPrint}
         />
       ) : (
         <div className="space-y-4">
           {activeQueue.map((job) => {
             const isWindows = job.gatewayType === 'WINDOWS_HOST';
+            const isIncomingToThisDevice = Boolean(myDeviceId && job.deviceId === myDeviceId);
+            const isImg = isImageFile({ name: job.originalName, type: job.mimeType });
+            const targetDeviceName = deviceNameMap.get(job.deviceId) || (isWindows ? 'Windows Laptop' : 'Paired Device');
+            const isBusy = busyJobId === job.id;
+
             return (
-              <Card key={job.id} className="p-5 space-y-4 hover:border-gray-700 transition-colors">
-                <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-xl bg-blue-600/15 text-blue-400 border border-blue-500/30 flex items-center justify-center flex-shrink-0">
-                      <FileText className="w-5 h-5" />
+              <Card
+                key={job.id}
+                className={`p-5 space-y-4 transition-colors ${
+                  isIncomingToThisDevice
+                    ? 'border-emerald-500/50 bg-emerald-950/15 hover:border-emerald-400'
+                    : 'hover:border-gray-700'
+                }`}
+              >
+                <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className={`w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0 border ${isImg ? 'bg-emerald-600/15 text-emerald-400 border-emerald-500/30' : 'bg-blue-600/15 text-blue-400 border-blue-500/30'}`}>
+                      {isImg ? <ImageIcon className="w-5 h-5" /> : <FileText className="w-5 h-5" />}
                     </div>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <h3 className="text-sm font-bold text-white">{job.originalName}</h3>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-sm font-bold text-white truncate max-w-[260px]">{job.originalName}</h3>
+                        {isIncomingToThisDevice && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                            <Inbox className="w-3 h-3" />
+                            Incoming for This Device
+                          </span>
+                        )}
                         <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold ${isWindows ? 'bg-sky-950 text-sky-300 border border-sky-800' : 'bg-emerald-950 text-emerald-300 border border-emerald-800'}`}>
                           {isWindows ? <Laptop className="w-3 h-3" /> : <Smartphone className="w-3 h-3" />}
-                          {isWindows ? 'Mode A: Windows Laptop' : 'Mode B: Android Phone'}
+                          To: {targetDeviceName}
                         </span>
                       </div>
-                      <div className="flex items-center gap-2 text-xs text-gray-400 mt-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-gray-400 mt-1">
                         <span className="font-mono text-[11px] text-gray-500">ID: {job.id}</span>
                         <span>•</span>
                         <span>{(job.fileSize / 1024).toFixed(1)} KB</span>
@@ -151,8 +323,44 @@ export const PrintQueuePage: React.FC<PrintQueuePageProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-3 w-full sm:w-auto justify-between sm:justify-end">
+                  <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto justify-start lg:justify-end">
                     <StatusBadge status={job.status} isSimulated={job.isSimulated} />
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      disabled={isBusy}
+                      onClick={() => handlePreviewFile(job)}
+                      leftIcon={<Eye className="w-3.5 h-3.5" />}
+                    >
+                      View
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      disabled={isBusy}
+                      onClick={() => handleDownloadFile(job)}
+                      leftIcon={<Download className="w-3.5 h-3.5" />}
+                    >
+                      Save
+                    </Button>
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      disabled={isBusy}
+                      onClick={() => handleBrowserPrint(job)}
+                      leftIcon={<Printer className="w-3.5 h-3.5" />}
+                    >
+                      Print
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      disabled={isBusy}
+                      onClick={() => handleMarkCompleted(job)}
+                      leftIcon={<CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />}
+                    >
+                      Done
+                    </Button>
                     <Button
                       variant="ghost"
                       size="xs"
@@ -184,6 +392,51 @@ export const PrintQueuePage: React.FC<PrintQueuePageProps> = ({
             );
           })}
         </div>
+      )}
+
+      {/* Document / Photo Preview Modal */}
+      {previewJob && previewObjectUrl && (
+        <Modal
+          isOpen={!!previewJob}
+          onClose={() => {
+            setPreviewJob(null);
+            if (previewObjectUrl) {
+              URL.revokeObjectURL(previewObjectUrl);
+              setPreviewObjectUrl(null);
+            }
+          }}
+          title={previewJob.originalName}
+          description={`${(previewJob.fileSize / 1024).toFixed(1)} KB • ${previewJob.options.copies} copy(ies) • ${previewJob.options.paperSize}`}
+          footer={
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <Button variant="outline" size="sm" onClick={() => handleDownloadFile(previewJob)} leftIcon={<Download className="w-3.5 h-3.5" />}>
+                Download
+              </Button>
+              <Button variant="primary" size="sm" onClick={() => handleBrowserPrint(previewJob)} leftIcon={<Printer className="w-3.5 h-3.5" />}>
+                Print Now
+              </Button>
+              <Button variant="secondary" size="sm" onClick={() => handleMarkCompleted(previewJob)} leftIcon={<CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />}>
+                Mark Completed
+              </Button>
+            </div>
+          }
+        >
+          <div className="bg-neutral-950 rounded-xl border border-gray-800 p-2 flex items-center justify-center max-h-[65vh] overflow-auto">
+            {previewMimeType.startsWith('image/') || isImageFile({ name: previewJob.originalName, type: previewMimeType }) ? (
+              <img
+                src={previewObjectUrl}
+                alt={previewJob.originalName}
+                className="max-w-full max-h-[60vh] object-contain rounded-lg"
+              />
+            ) : (
+              <iframe
+                src={previewObjectUrl}
+                title={previewJob.originalName}
+                className="w-full h-[60vh] rounded-lg bg-white"
+              />
+            )}
+          </div>
+        </Modal>
       )}
 
       {/* Cancel Confirmation Dialog */}

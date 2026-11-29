@@ -22,6 +22,15 @@ import {
   syncFetchPairingSessionByCode,
   syncFetchPairingSessionById,
 } from '../utils/pairingSync.js';
+import { isFirebaseConfigured } from '../services/firebaseAdmin.js';
+import {
+  FS_COLLECTIONS,
+  fsSaveDoc,
+  fsDeleteDoc,
+  fsLoadAllCollections,
+  fsSaveFileBuffer,
+  fsLoadFileBuffer,
+} from './firestorePersistence.js';
 
 interface DatabaseData {
   users: User[];
@@ -38,10 +47,22 @@ interface DatabaseData {
   orderAuditEvents: OrderAuditEvent[];
 }
 
+const PAIRING_STATUS_RANK: Record<string, number> = {
+  PENDING: 1,
+  CLAIMED: 2,
+  APPROVED: 3,
+  COMPLETED: 4,
+  CANCELLED: 4,
+  EXPIRED: 4,
+};
+
 export class DataStore {
   private static instance: DataStore;
   private filePath: string;
   private data: DatabaseData;
+  private pendingSyncPromises: Promise<any>[] = [];
+  private lastHydratedAt = 0;
+  private hydrationPromise: Promise<void> | null = null;
 
   private constructor(filePath?: string) {
     this.filePath = filePath || (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME
@@ -69,6 +90,122 @@ export class DataStore {
       DataStore.instance = new DataStore(customPath);
     }
     return DataStore.instance;
+  }
+
+  private queueSync(promise: Promise<any>): void {
+    const tracked = promise
+      .catch((err) => {
+        console.warn('[DataStore] Cloud sync warning:', err?.message || err);
+      })
+      .finally(() => {
+        const idx = this.pendingSyncPromises.indexOf(tracked);
+        if (idx >= 0) {
+          this.pendingSyncPromises.splice(idx, 1);
+        }
+      });
+    this.pendingSyncPromises.push(tracked);
+  }
+
+  public async flushSync(): Promise<void> {
+    if (this.pendingSyncPromises.length === 0) return;
+    const batch = [...this.pendingSyncPromises];
+    await Promise.allSettled(batch);
+  }
+
+  private mergeCollectionById<T extends { id: string }>(
+    local: T[],
+    remote: T[],
+    getTimestamp: (item: any) => number = (i) => i.updatedAt || i.lastSeenAt || i.lastActiveAt || i.completedAt || i.timestamp || i.createdAt || 0
+  ): T[] {
+    const map = new Map<string, T>();
+    for (const item of local) {
+      map.set(item.id, item);
+    }
+    for (const rItem of remote) {
+      const existing = map.get(rItem.id);
+      if (!existing) {
+        map.set(rItem.id, rItem);
+      } else if (getTimestamp(rItem) >= getTimestamp(existing)) {
+        map.set(rItem.id, rItem);
+      }
+    }
+    return Array.from(map.values());
+  }
+
+  public async ensureHydrated(force = false): Promise<void> {
+    if (!isFirebaseConfigured() || process.env.NODE_ENV === 'test') return;
+
+    const now = Date.now();
+    if (!force && now - this.lastHydratedAt < 1500) {
+      return;
+    }
+
+    if (this.hydrationPromise) {
+      return this.hydrationPromise;
+    }
+
+    this.hydrationPromise = (async () => {
+      try {
+        const remote = await fsLoadAllCollections();
+        if (!remote) return;
+
+        this.data.users = this.mergeCollectionById(this.data.users, remote.users);
+        this.data.guestWorkspaces = this.mergeCollectionById(this.data.guestWorkspaces, remote.guestWorkspaces);
+        this.data.devices = this.mergeCollectionById(this.data.devices, remote.devices);
+        this.data.deviceCredentials = this.mergeCollectionById(this.data.deviceCredentials, remote.deviceCredentials);
+        this.data.pairingSessions = this.mergeCollectionById(
+          this.data.pairingSessions,
+          remote.pairingSessions,
+          (s) => (PAIRING_STATUS_RANK[s.status] || 0) * 1e13 + (s.completedAt || s.attempts || s.createdAt || 0)
+        );
+        this.data.printers = this.mergeCollectionById(this.data.printers, remote.printers);
+        this.data.printJobs = this.mergeCollectionById(this.data.printJobs, remote.printJobs);
+        this.data.printJobEvents = this.mergeCollectionById(this.data.printJobEvents, remote.printJobEvents);
+        this.data.fileMetadata = this.mergeCollectionById(this.data.fileMetadata, remote.fileMetadata);
+        this.data.stations = this.mergeCollectionById(this.data.stations, remote.stations);
+        this.data.orders = this.mergeCollectionById(this.data.orders, remote.orders);
+        this.data.orderAuditEvents = this.mergeCollectionById(this.data.orderAuditEvents, remote.orderAuditEvents);
+
+        this.lastHydratedAt = Date.now();
+        this.persist();
+      } catch (err: any) {
+        console.warn('[DataStore] Hydration failed (continuing with local cache):', err?.message || err);
+      } finally {
+        this.hydrationPromise = null;
+      }
+    })();
+
+    return this.hydrationPromise;
+  }
+
+  public async saveFileBuffer(
+    fileKey: string,
+    localPath: string,
+    mimeType: string,
+    originalName: string
+  ): Promise<void> {
+    if (!isFirebaseConfigured() || process.env.NODE_ENV === 'test') return;
+    try {
+      if (fs.existsSync(localPath)) {
+        const buffer = fs.readFileSync(localPath);
+        await fsSaveFileBuffer(fileKey, buffer, mimeType, originalName);
+      }
+    } catch (err: any) {
+      console.warn('[DataStore] Cloud file blob persistence warning:', err?.message || err);
+    }
+  }
+
+  public async loadFileBuffer(
+    fileKey: string,
+    localPath?: string
+  ): Promise<{ buffer: Buffer; mimeType?: string; originalName?: string } | null> {
+    if (localPath && fs.existsSync(localPath)) {
+      return { buffer: fs.readFileSync(localPath) };
+    }
+    if (isFirebaseConfigured() && process.env.NODE_ENV !== 'test') {
+      return fsLoadFileBuffer(fileKey);
+    }
+    return null;
   }
 
   private load(): void {
@@ -120,6 +257,7 @@ export class DataStore {
   public createUser(user: User): User {
     this.data.users.push(user);
     this.persist();
+    this.queueSync(fsSaveDoc(FS_COLLECTIONS.users, user.id, user));
     return user;
   }
 
@@ -129,6 +267,7 @@ export class DataStore {
       user.passwordHash = newPasswordHash;
       user.updatedAt = Date.now();
       this.persist();
+      this.queueSync(fsSaveDoc(FS_COLLECTIONS.users, user.id, user));
       return true;
     }
     return false;
@@ -138,6 +277,7 @@ export class DataStore {
   public createGuestWorkspace(workspace: GuestWorkspace): GuestWorkspace {
     this.data.guestWorkspaces.push(workspace);
     this.persist();
+    this.queueSync(fsSaveDoc(FS_COLLECTIONS.guestWorkspaces, workspace.id, workspace));
     return workspace;
   }
 
@@ -157,6 +297,7 @@ export class DataStore {
       Object.assign(ws, updates);
       ws.lastActiveAt = Date.now();
       this.persist();
+      this.queueSync(fsSaveDoc(FS_COLLECTIONS.guestWorkspaces, ws.id, ws));
     }
     return ws;
   }
@@ -167,6 +308,7 @@ export class DataStore {
       ws.pairedDeviceIds.push(deviceId);
       ws.lastActiveAt = Date.now();
       this.persist();
+      this.queueSync(fsSaveDoc(FS_COLLECTIONS.guestWorkspaces, ws.id, ws));
     }
   }
 
@@ -176,6 +318,7 @@ export class DataStore {
       ws.pairedDeviceIds = ws.pairedDeviceIds.filter((id) => id !== deviceId);
       ws.lastActiveAt = Date.now();
       this.persist();
+      this.queueSync(fsSaveDoc(FS_COLLECTIONS.guestWorkspaces, ws.id, ws));
     }
   }
 
@@ -210,7 +353,9 @@ export class DataStore {
       this.data.devices.push(device);
     }
     this.persist();
-    return this.findDeviceById(device.id)!;
+    const saved = this.findDeviceById(device.id)!;
+    this.queueSync(fsSaveDoc(FS_COLLECTIONS.devices, saved.id, saved));
+    return saved;
   }
 
   public updateDeviceOnline(deviceId: string, isOnline: boolean, metadata?: Partial<Device>): void {
@@ -223,6 +368,7 @@ export class DataStore {
       }
       dev.updatedAt = Date.now();
       this.persist();
+      this.queueSync(fsSaveDoc(FS_COLLECTIONS.devices, dev.id, dev));
     }
   }
 
@@ -232,13 +378,12 @@ export class DataStore {
       dev.isRevoked = true;
       dev.isOnline = false;
       dev.updatedAt = Date.now();
-      // Revoke associated credential
       this.revokeDeviceCredential(deviceId);
-      // Remove from any guest workspace list
       if (dev.workspaceId) {
         this.removeDeviceFromGuestWorkspace(dev.workspaceId, deviceId);
       }
       this.persist();
+      this.queueSync(fsSaveDoc(FS_COLLECTIONS.devices, dev.id, dev));
       return true;
     }
     return false;
@@ -247,9 +392,12 @@ export class DataStore {
   public deleteDevice(deviceId: string): boolean {
     const initialLen = this.data.devices.length;
     this.data.devices = this.data.devices.filter((d) => d.id !== deviceId);
+    const removedPrinters = this.data.printers.filter((p) => p.deviceId === deviceId);
     this.data.printers = this.data.printers.filter((p) => p.deviceId !== deviceId);
     this.revokeDeviceCredential(deviceId);
     this.persist();
+    this.queueSync(fsDeleteDoc(FS_COLLECTIONS.devices, deviceId));
+    removedPrinters.forEach((p) => this.queueSync(fsDeleteDoc(FS_COLLECTIONS.printers, p.id)));
     return this.data.devices.length < initialLen;
   }
 
@@ -258,6 +406,7 @@ export class DataStore {
     this.data.deviceCredentials = this.data.deviceCredentials.filter((c) => c.deviceId !== cred.deviceId);
     this.data.deviceCredentials.push(cred);
     this.persist();
+    this.queueSync(fsSaveDoc(FS_COLLECTIONS.deviceCredentials, cred.id, cred));
     return cred;
   }
 
@@ -271,6 +420,7 @@ export class DataStore {
     if (cred) {
       cred.isRevoked = true;
       this.persist();
+      this.queueSync(fsSaveDoc(FS_COLLECTIONS.deviceCredentials, cred.id, cred));
     }
   }
 
@@ -282,12 +432,21 @@ export class DataStore {
   }
 
   // --- Bidirectional Pairing Sessions ---
+  private shouldPreferRemoteSession(local: PairingSession | undefined, remote: PairingSession): boolean {
+    if (!local) return true;
+    const localRank = PAIRING_STATUS_RANK[local.status] || 0;
+    const remoteRank = PAIRING_STATUS_RANK[remote.status] || 0;
+    if (remoteRank > localRank) return true;
+    if (remoteRank === localRank && (remote.completedAt || 0) > (local.completedAt || 0)) return true;
+    if (remoteRank === localRank && remote.attempts > local.attempts) return true;
+    return false;
+  }
+
   public createPairingSession(session: PairingSession): PairingSession {
     this.data.pairingSessions.push(session);
     this.persist();
-    syncPublishPairingSession(session).catch((err) => {
-      console.warn('[DataStore] Background pairing session sync warning:', err.message);
-    });
+    this.queueSync(syncPublishPairingSession(session));
+    this.queueSync(fsSaveDoc(FS_COLLECTIONS.pairingSessions, session.id, session));
     return session;
   }
 
@@ -298,10 +457,11 @@ export class DataStore {
 
   public async findPairingSessionByIdAsync(id: string): Promise<PairingSession | undefined> {
     const local = this.findPairingSessionById(id);
-    if (local) return local;
+    const isTerminal = local && ['COMPLETED', 'CANCELLED'].includes(local.status);
+    if (local && isTerminal) return local;
 
     const remote = await syncFetchPairingSessionById(id);
-    if (remote) {
+    if (remote && this.shouldPreferRemoteSession(local, remote)) {
       const idx = this.data.pairingSessions.findIndex((s) => s.id === remote.id);
       if (idx >= 0) {
         this.data.pairingSessions[idx] = remote;
@@ -311,7 +471,7 @@ export class DataStore {
       this.persist();
       return remote;
     }
-    return undefined;
+    return local;
   }
 
   public findPairingSessionByCode(code: string): PairingSession | undefined {
@@ -324,11 +484,12 @@ export class DataStore {
 
   public async findPairingSessionByCodeAsync(code: string): Promise<PairingSession | undefined> {
     const local = this.findPairingSessionByCode(code);
-    if (local) return local;
+    const isTerminal = local && ['COMPLETED', 'CANCELLED'].includes(local.status);
+    if (local && isTerminal) return local;
 
     // Distributed fallback for multi-container serverless execution
     const remote = await syncFetchPairingSessionByCode(code);
-    if (remote) {
+    if (remote && this.shouldPreferRemoteSession(local, remote)) {
       const idx = this.data.pairingSessions.findIndex((s) => s.id === remote.id);
       if (idx >= 0) {
         this.data.pairingSessions[idx] = remote;
@@ -338,7 +499,7 @@ export class DataStore {
       this.persist();
       return remote;
     }
-    return undefined;
+    return local;
   }
 
   public findPairingSessionByQrToken(qrToken: string): PairingSession | undefined {
@@ -351,18 +512,20 @@ export class DataStore {
     if (session) {
       Object.assign(session, updates);
       this.persist();
-      syncPublishPairingSession(session).catch(() => {});
+      this.queueSync(syncPublishPairingSession(session));
+      this.queueSync(fsSaveDoc(FS_COLLECTIONS.pairingSessions, session.id, session));
     }
     return session;
   }
 
-  public markPairingSessionUsed(code: string, deviceId: string): void {
+  public markPairingSessionUsed(code: string, _deviceId: string): void {
     const s = this.findPairingSessionByCode(code);
     if (s) {
       s.status = 'COMPLETED';
       s.completedAt = Date.now();
       this.persist();
-      syncPublishPairingSession(s).catch(() => {});
+      this.queueSync(syncPublishPairingSession(s));
+      this.queueSync(fsSaveDoc(FS_COLLECTIONS.pairingSessions, s.id, s));
     }
   }
 
@@ -408,7 +571,9 @@ export class DataStore {
       this.data.printers.push(printer);
     }
     this.persist();
-    return this.findPrinterById(printer.id)!;
+    const saved = this.findPrinterById(printer.id)!;
+    this.queueSync(fsSaveDoc(FS_COLLECTIONS.printers, saved.id, saved));
+    return saved;
   }
 
   public updatePrinterStatus(
@@ -424,6 +589,7 @@ export class DataStore {
       if (errorMessage !== undefined) p.errorMessage = errorMessage;
       p.lastSeenAt = Date.now();
       this.persist();
+      this.queueSync(fsSaveDoc(FS_COLLECTIONS.printers, p.id, p));
     }
     return p;
   }
@@ -432,6 +598,7 @@ export class DataStore {
     const initialLen = this.data.printers.length;
     this.data.printers = this.data.printers.filter((p) => p.id !== id);
     this.persist();
+    this.queueSync(fsDeleteDoc(FS_COLLECTIONS.printers, id));
     return this.data.printers.length < initialLen;
   }
 
@@ -439,6 +606,7 @@ export class DataStore {
   public createPrintJob(job: PrintJob): PrintJob {
     this.data.printJobs.push(job);
     this.persist();
+    this.queueSync(fsSaveDoc(FS_COLLECTIONS.printJobs, job.id, job));
     return job;
   }
 
@@ -469,6 +637,7 @@ export class DataStore {
   }
 
   public findPrintJobsByDeviceId(deviceId: string): PrintJob[] {
+    this.load();
     return this.data.printJobs
       .filter((j) => j.deviceId === deviceId)
       .sort((a, b) => b.createdAt - a.createdAt);
@@ -489,8 +658,7 @@ export class DataStore {
       if (message) job.errorMessage = status === 'FAILED' ? message : null;
       job.updatedAt = Date.now();
 
-      // Record Event
-      this.data.printJobEvents.push({
+      const evt: PrintJobEvent = {
         id: `evt-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
         jobId: id,
         status,
@@ -498,14 +666,18 @@ export class DataStore {
         message: message || '',
         isSimulated: isSimulated ?? job.isSimulated,
         timestamp: Date.now(),
-      });
+      };
+      this.data.printJobEvents.push(evt);
 
       this.persist();
+      this.queueSync(fsSaveDoc(FS_COLLECTIONS.printJobs, job.id, job));
+      this.queueSync(fsSaveDoc(FS_COLLECTIONS.printJobEvents, evt.id, evt));
     }
     return job;
   }
 
   public getEventsForJob(jobId: string): PrintJobEvent[] {
+    this.load();
     return this.data.printJobEvents
       .filter((e) => e.jobId === jobId)
       .sort((a, b) => a.timestamp - b.timestamp);
@@ -515,10 +687,12 @@ export class DataStore {
   public createFileMetadata(metadata: FileMetadata): FileMetadata {
     this.data.fileMetadata.push(metadata);
     this.persist();
+    this.queueSync(fsSaveDoc(FS_COLLECTIONS.fileMetadata, metadata.id, metadata));
     return metadata;
   }
 
   public findFileMetadataByJobId(jobId: string): FileMetadata | undefined {
+    this.load();
     return this.data.fileMetadata.find((m) => m.jobId === jobId);
   }
 
@@ -551,19 +725,23 @@ export class DataStore {
   public createStation(station: PrinterStation): PrinterStation {
     this.data.stations.push(station);
     this.persist();
+    this.queueSync(fsSaveDoc(FS_COLLECTIONS.stations, station.id, station));
     return station;
   }
 
   public findStationById(id: string): PrinterStation | undefined {
+    this.load();
     return this.data.stations.find((s) => s.id === id);
   }
 
   public findStationBySlug(slug: string): PrinterStation | undefined {
+    this.load();
     const clean = slug.toLowerCase().trim();
     return this.data.stations.find((s) => s.slug.toLowerCase().trim() === clean);
   }
 
   public findStationsByScope(scopeId: string): PrinterStation[] {
+    this.load();
     return this.data.stations.filter(
       (s) => s.workspaceId === scopeId || s.ownerId === scopeId
     );
@@ -577,7 +755,9 @@ export class DataStore {
       this.data.stations.push(station);
     }
     this.persist();
-    return this.findStationById(station.id)!;
+    const saved = this.findStationById(station.id)!;
+    this.queueSync(fsSaveDoc(FS_COLLECTIONS.stations, saved.id, saved));
+    return saved;
   }
 
   public updateStation(id: string, updates: Partial<PrinterStation>): PrinterStation | undefined {
@@ -585,6 +765,7 @@ export class DataStore {
     if (!s) return undefined;
     Object.assign(s, updates, { updatedAt: Date.now() });
     this.persist();
+    this.queueSync(fsSaveDoc(FS_COLLECTIONS.stations, s.id, s));
     return s;
   }
 
@@ -593,6 +774,7 @@ export class DataStore {
     this.data.stations = this.data.stations.filter((s) => s.id !== id);
     if (this.data.stations.length !== initialLen) {
       this.persist();
+      this.queueSync(fsDeleteDoc(FS_COLLECTIONS.stations, id));
       return true;
     }
     return false;
@@ -607,6 +789,7 @@ export class DataStore {
       if (defaultPrinterId && !existing[0].defaultPrinterId) {
         existing[0].defaultPrinterId = defaultPrinterId;
         this.persist();
+        this.queueSync(fsSaveDoc(FS_COLLECTIONS.stations, existing[0].id, existing[0]));
       }
       return existing[0];
     }
@@ -655,29 +838,35 @@ export class DataStore {
       `Order ${order.orderNumber} created with ${order.totalDocuments} document(s)`
     );
     this.persist();
+    this.queueSync(fsSaveDoc(FS_COLLECTIONS.orders, order.id, order));
     return order;
   }
 
   public findOrderById(id: string): PrintOrder | undefined {
+    this.load();
     return this.data.orders.find((o) => o.id === id);
   }
 
   public findOrderByNumber(orderNumber: string): PrintOrder | undefined {
+    this.load();
     const clean = orderNumber.toUpperCase().trim();
     return this.data.orders.find((o) => o.orderNumber.toUpperCase().trim() === clean);
   }
 
   public findOrderByToken(customerToken: string): PrintOrder | undefined {
+    this.load();
     return this.data.orders.find((o) => o.customerToken === customerToken);
   }
 
   public findOrdersByStationId(stationId: string): PrintOrder[] {
+    this.load();
     return this.data.orders
       .filter((o) => o.stationId === stationId)
       .sort((a, b) => b.createdAt - a.createdAt);
   }
 
   public findOrdersByScope(scopeId: string): PrintOrder[] {
+    this.load();
     return this.data.orders
       .filter((o) => o.workspaceId === scopeId)
       .sort((a, b) => b.createdAt - a.createdAt);
@@ -703,6 +892,7 @@ export class DataStore {
       message || `Order status updated to ${status}`
     );
     this.persist();
+    this.queueSync(fsSaveDoc(FS_COLLECTIONS.orders, order.id, order));
     return order;
   }
 
@@ -728,6 +918,7 @@ export class DataStore {
       message || `Payment status changed to ${paymentStatus}`
     );
     this.persist();
+    this.queueSync(fsSaveDoc(FS_COLLECTIONS.orders, order.id, order));
     return order;
   }
 
@@ -746,10 +937,12 @@ export class DataStore {
       timestamp: Date.now(),
     };
     this.data.orderAuditEvents.push(event);
+    this.queueSync(fsSaveDoc(FS_COLLECTIONS.orderAuditEvents, event.id, event));
     return event;
   }
 
   public getOrderAuditEvents(orderId: string): OrderAuditEvent[] {
+    this.load();
     return this.data.orderAuditEvents
       .filter((e) => e.orderId === orderId)
       .sort((a, b) => a.timestamp - b.timestamp);
@@ -757,4 +950,3 @@ export class DataStore {
 }
 
 export const store = DataStore.getInstance();
-

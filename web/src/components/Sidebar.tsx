@@ -36,8 +36,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const { user, logout } = useAuth();
 
-  const hasWindows = devices.some((d) => d.gatewayType === 'WINDOWS_HOST' && d.isOnline);
-  const hasAndroid = devices.some((d) => (d.gatewayType === 'ANDROID_USB' || !d.gatewayType) && d.isOnline);
+  const hasWindows = devices.some((d) => (d.gatewayType === 'WINDOWS_HOST' || d.roles?.includes('WINDOWS_GATEWAY')) && d.isOnline);
+  const hasAndroid = devices.some((d) => (d.gatewayType === 'ANDROID_USB' || d.roles?.includes('ANDROID_GATEWAY')) && d.isOnline);
 
   const navItems = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },

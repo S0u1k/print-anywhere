@@ -94,22 +94,26 @@ export async function syncPublishPairingSession(session: PairingSession): Promis
   }
 
   // 2. Encrypted Distributed Sync Layer (Guarantees multi-instance Vercel Serverless consistency)
+  if (process.env.NODE_ENV === 'test') return;
   try {
-    const encrypted = encryptSession(session, normCode);
+    const encryptedByCode = encryptSession(session, normCode);
+    const encryptedById = encryptSession(session, session.id);
     const topicByCode = deriveTopicName(normCode);
     const topicById = deriveTopicName(session.id);
 
-    // Publish to both topicByCode and topicById concurrently
+    // Publish to both topicByCode (keyed by pairingCode) and topicById (keyed by sessionId) concurrently
     await Promise.allSettled([
       fetch(`${SYNC_RELAY_BASE}/${topicByCode}`, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain', 'Title': 'Pairing Session' },
-        body: encrypted,
+        body: encryptedByCode,
+        signal: AbortSignal.timeout(3500),
       }),
       fetch(`${SYNC_RELAY_BASE}/${topicById}`, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain', 'Title': 'Pairing Session' },
-        body: encrypted,
+        body: encryptedById,
+        signal: AbortSignal.timeout(3500),
       }),
     ]);
   } catch (err: any) {
@@ -157,6 +161,7 @@ export async function syncFetchPairingSessionByCode(code: string): Promise<Pairi
   }
 
   // 2. Fetch from Distributed Sync Layer
+  if (process.env.NODE_ENV === 'test') return null;
   try {
     const topic = deriveTopicName(normCode);
     const res = await fetch(`${SYNC_RELAY_BASE}/${topic}/raw?poll=1`, {
@@ -210,6 +215,7 @@ export async function syncFetchPairingSessionById(sessionId: string): Promise<Pa
   }
 
   // 2. Distributed Sync Layer lookup by Session ID
+  if (process.env.NODE_ENV === 'test') return null;
   try {
     const topic = deriveTopicName(sessionId);
     const res = await fetch(`${SYNC_RELAY_BASE}/${topic}/raw?poll=1`, {
@@ -221,15 +227,10 @@ export async function syncFetchPairingSessionById(sessionId: string): Promise<Pa
       const raw = await res.text();
       const lines = raw.trim().split('\n').filter(Boolean);
       for (let i = lines.length - 1; i >= 0; i--) {
-        // Here we try decrypting with the session's pairingCode once inspected
-        try {
-          const envelope = JSON.parse(lines[i]);
-          if (envelope && envelope.iv && envelope.tag && envelope.data) {
-            // Brute key derivation is not needed if session is queried by ID;
-            // The publisher writes the encrypted session with code
-            // Alternatively, envelope can carry plain status if needed, or session can be decrypted
-          }
-        } catch {}
+        const decrypted = decryptSession(lines[i], sessionId);
+        if (decrypted && decrypted.id === sessionId) {
+          return decrypted;
+        }
       }
     }
   } catch (err: any) {

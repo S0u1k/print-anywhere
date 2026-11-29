@@ -35,7 +35,7 @@ router.get('/:id', requireSessionAuth, (req: AuthenticatedRequest, res: Response
 });
 
 // POST /api/printers — Register or update a printer attached to a device
-router.post('/', requireSessionAuth, (req: AuthenticatedRequest, res: Response) => {
+router.post('/', requireSessionAuth, async (req: AuthenticatedRequest, res: Response) => {
   const {
     id,
     deviceId,
@@ -91,11 +91,12 @@ router.post('/', requireSessionAuth, (req: AuthenticatedRequest, res: Response) 
   };
 
   const saved = store.upsertPrinter(printer);
+  await store.flushSync();
   res.status(201).json({ printer: saved });
 });
 
 // DELETE /api/printers/:id — Delete a printer
-router.delete('/:id', requireSessionAuth, (req: AuthenticatedRequest, res: Response) => {
+router.delete('/:id', requireSessionAuth, async (req: AuthenticatedRequest, res: Response) => {
   const printerId = String(req.params.id);
   const scopeId = req.workspaceId!;
   const printer = store.findPrinterById(printerId);
@@ -111,6 +112,7 @@ router.delete('/:id', requireSessionAuth, (req: AuthenticatedRequest, res: Respo
   }
 
   store.deletePrinter(printerId);
+  await store.flushSync();
   res.json({ message: 'Printer deleted successfully' });
 });
 

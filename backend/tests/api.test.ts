@@ -151,4 +151,53 @@ describe('PocketPrint Bridge Cloud Relay API Tests', () => {
     expect(cancelRes.status).toBe(200);
     expect(cancelRes.body.jobId).toBe(jobId);
   });
+
+  test('9. Upload valid PNG photo, preview via /file, and mark completed', async () => {
+    const samplePngPath = path.join(__dirname, 'test_sample.png');
+    // Minimal 1x1 valid PNG magic header + IHDR + IEND
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+      0x89, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+      0x44, 0xae, 0x42, 0x60, 0x82,
+    ]);
+    fs.writeFileSync(samplePngPath, pngBytes);
+
+    try {
+      const uploadRes = await request(app)
+        .post('/api/jobs/upload')
+        .set('Authorization', `Bearer ${userToken}`)
+        .field('deviceId', testDeviceId)
+        .field('copies', '1')
+        .attach('file', samplePngPath);
+
+      expect(uploadRes.status).toBe(201);
+      expect(uploadRes.body.job.mimeType).toBe('image/png');
+
+      const jobId = uploadRes.body.job.id;
+
+      // Preview/retrieve non-destructively via /file
+      const fileRes = await request(app)
+        .get(`/api/jobs/${jobId}/file`)
+        .set('Authorization', `Bearer ${userToken}`);
+
+      expect(fileRes.status).toBe(200);
+      expect(fileRes.headers['content-type']).toContain('image/png');
+
+      // Mark completed via status patch
+      const statusRes = await request(app)
+        .patch(`/api/jobs/${jobId}/status`)
+        .set('Authorization', `Bearer ${userToken}`)
+        .send({ status: 'COMPLETED', progressPercent: 100, message: 'Printed photo' });
+
+      expect(statusRes.status).toBe(200);
+      expect(statusRes.body.job.status).toBe('COMPLETED');
+    } finally {
+      if (fs.existsSync(samplePngPath)) {
+        fs.unlinkSync(samplePngPath);
+      }
+    }
+  });
 });

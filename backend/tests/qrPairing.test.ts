@@ -115,4 +115,76 @@ describe('QR Scanner Backend Token Validation & Claim Tests', () => {
     expect(statusRes.body.status).toBe('COMPLETED');
     expect(statusRes.body.claimerToken).toBeDefined();
   });
+
+  test('4. End-to-end cross-device photo transfer after QR pairing', async () => {
+    // 1. Device A (Android Phone) generates QR
+    const initRes = await request(app)
+      .post('/api/pairing/sessions')
+      .send({
+        initiatorDeviceId: 'phone-e2e-1',
+        initiatorDeviceName: 'Android Phone',
+        initiatorDeviceType: 'PHONE',
+        initiatorOs: 'Android 14',
+        initiatorGatewayRole: 'ANDROID_GATEWAY',
+        printerModel: 'Canon PIXMA MG2570S',
+      });
+    expect(initRes.status).toBe(201);
+
+    // 2. Device B (Laptop) claims QR
+    const claimRes = await request(app)
+      .post(`/api/pairing/sessions/${initRes.body.sessionId}/claim`)
+      .send({
+        qrToken: initRes.body.qrToken,
+        claimerDeviceId: 'laptop-e2e-1',
+        claimerDeviceName: 'Windows Controller',
+        claimerDeviceType: 'LAPTOP',
+        claimerOs: 'Windows 11',
+        claimerGatewayRole: 'CONTROLLER',
+      });
+    expect(claimRes.status).toBe(200);
+
+    // 3. Approve
+    const approveRes = await request(app)
+      .post(`/api/pairing/sessions/${initRes.body.sessionId}/approve`)
+      .send({ approved: true });
+    expect(approveRes.status).toBe(200);
+
+    const initiatorToken = approveRes.body.initiatorToken;
+    const claimerToken = approveRes.body.claimerToken;
+
+    // 4. Both devices pass /api/auth/me and see auto-registered printer
+    const meRes = await request(app)
+      .get('/api/auth/me')
+      .set('Authorization', `Bearer ${claimerToken}`);
+    expect(meRes.status).toBe(200);
+
+    const printersRes = await request(app)
+      .get('/api/printers')
+      .set('Authorization', `Bearer ${claimerToken}`);
+    expect(printersRes.status).toBe(200);
+    expect(printersRes.body.printers.length).toBeGreaterThanOrEqual(1);
+
+    // 5. Laptop sends a PDF to Android Phone
+    const validPdf = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF');
+    const uploadRes = await request(app)
+      .post('/api/jobs/upload')
+      .set('Authorization', `Bearer ${claimerToken}`)
+      .field('deviceId', 'phone-e2e-1')
+      .attach('file', validPdf, 'cross_device.pdf');
+    expect(uploadRes.status).toBe(201);
+    const jobId = uploadRes.body.job.id;
+
+    // 6. Phone polls jobs and downloads/views the file
+    const jobsRes = await request(app)
+      .get('/api/jobs')
+      .set('Authorization', `Bearer ${initiatorToken}`);
+    expect(jobsRes.status).toBe(200);
+    expect(jobsRes.body.jobs.some((j: any) => j.id === jobId)).toBe(true);
+
+    const fileRes = await request(app)
+      .get(`/api/jobs/${jobId}/file`)
+      .set('Authorization', `Bearer ${initiatorToken}`);
+    expect(fileRes.status).toBe(200);
+    expect(fileRes.headers['content-type']).toContain('application/pdf');
+  });
 });

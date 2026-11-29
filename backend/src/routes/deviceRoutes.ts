@@ -19,7 +19,7 @@ router.get('/', requireSessionAuth, (req: AuthenticatedRequest, res: Response) =
 });
 
 // Generate Pairing Code (Legacy endpoint preserved for backwards compatibility)
-router.post('/pair-code', requireSessionAuth, (req: AuthenticatedRequest, res: Response) => {
+router.post('/pair-code', requireSessionAuth, async (req: AuthenticatedRequest, res: Response) => {
   const pairingCode = Math.floor(100000 + Math.random() * 900000).toString();
   const expiresAt = Date.now() + 10 * 60 * 1000;
   const scopeId = req.workspaceId!;
@@ -43,6 +43,7 @@ router.post('/pair-code', requireSessionAuth, (req: AuthenticatedRequest, res: R
     expiresAt,
     createdAt: Date.now(),
   });
+  await store.flushSync();
 
   const serverUrl = process.env.RELAY_PUBLIC_URL || `${req.protocol}://${req.get('host')}`;
   const qrPayload = JSON.stringify({
@@ -77,7 +78,7 @@ router.post('/pair', async (req: Request, res: Response) => {
     }
 
     const { pairingCode, deviceId, deviceName, gatewayType } = parse.data;
-    const session = store.findPairingSessionByCode(pairingCode);
+    const session = await store.findPairingSessionByCodeAsync(pairingCode);
 
     if (!session) {
       res.status(400).json({ error: 'Invalid or expired pairing code' });
@@ -116,6 +117,7 @@ router.post('/pair', async (req: Request, res: Response) => {
       createdAt: Date.now(),
       updatedAt: Date.now(),
     });
+    await store.flushSync();
 
     res.status(200).json({
       message: 'Device paired successfully',
@@ -128,7 +130,7 @@ router.post('/pair', async (req: Request, res: Response) => {
 });
 
 // Rename Device
-router.patch('/:id', requireSessionAuth, (req: AuthenticatedRequest, res: Response) => {
+router.patch('/:id', requireSessionAuth, async (req: AuthenticatedRequest, res: Response) => {
   const deviceId = String(req.params.id);
   const scopeId = req.workspaceId!;
   const { name } = req.body;
@@ -147,12 +149,13 @@ router.patch('/:id', requireSessionAuth, (req: AuthenticatedRequest, res: Respon
   device.name = name.trim();
   device.updatedAt = Date.now();
   store.upsertDevice(device);
+  await store.flushSync();
 
   res.json({ message: 'Device updated successfully', device });
 });
 
 // Revoke Device Access
-router.post('/:id/revoke', requireSessionAuth, (req: AuthenticatedRequest, res: Response) => {
+router.post('/:id/revoke', requireSessionAuth, async (req: AuthenticatedRequest, res: Response) => {
   const deviceId = String(req.params.id);
   const scopeId = req.workspaceId!;
   const device = store.findDeviceById(deviceId);
@@ -163,6 +166,7 @@ router.post('/:id/revoke', requireSessionAuth, (req: AuthenticatedRequest, res: 
   }
 
   store.revokeDevice(deviceId);
+  await store.flushSync();
   broadcastDeviceRevoked(deviceId);
   broadcastToScope(scopeId, 'device:revoked', { deviceId });
 
@@ -174,7 +178,7 @@ router.post('/:id/revoke', requireSessionAuth, (req: AuthenticatedRequest, res: 
 });
 
 // Delete / Unpair device
-router.delete('/:id', requireSessionAuth, (req: AuthenticatedRequest, res: Response) => {
+router.delete('/:id', requireSessionAuth, async (req: AuthenticatedRequest, res: Response) => {
   const deviceId = String(req.params.id);
   const scopeId = req.workspaceId!;
   const device = store.findDeviceById(deviceId);
@@ -186,6 +190,7 @@ router.delete('/:id', requireSessionAuth, (req: AuthenticatedRequest, res: Respo
 
   store.revokeDevice(deviceId);
   store.deleteDevice(deviceId);
+  await store.flushSync();
   broadcastDeviceRevoked(deviceId);
   broadcastToScope(scopeId, 'device:removed', { deviceId });
 

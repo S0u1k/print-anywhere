@@ -45,8 +45,15 @@ export const DeviceManagementPage: React.FC<DeviceManagementPageProps> = ({ devi
   const [deviceToDelete, setDeviceToDelete] = useState<Device | null>(null);
   const [unpairing, setUnpairing] = useState<boolean>(false);
 
-  const windowsGateways = devices.filter((d) => d.gatewayType === 'WINDOWS_HOST');
-  const androidGateways = devices.filter((d) => d.gatewayType === 'ANDROID_USB' || (!d.gatewayType && !d.name.includes('Windows')));
+  const windowsGateways = devices.filter((d) => d.gatewayType === 'WINDOWS_HOST' || d.roles?.includes('WINDOWS_GATEWAY'));
+  const androidGateways = devices.filter((d) => d.gatewayType === 'ANDROID_USB' || d.roles?.includes('ANDROID_GATEWAY'));
+  const controllerDevices = devices.filter(
+    (d) =>
+      d.gatewayType !== 'WINDOWS_HOST' &&
+      d.gatewayType !== 'ANDROID_USB' &&
+      !d.roles?.includes('WINDOWS_GATEWAY') &&
+      !d.roles?.includes('ANDROID_GATEWAY')
+  );
 
   const handleOpenRename = (device: Device) => {
     setEditingDevice(device);
@@ -301,6 +308,83 @@ export const DeviceManagementPage: React.FC<DeviceManagementPageProps> = ({ devi
           </div>
         )}
       </div>
+
+      {/* SECTION 3: Paired Sender / Receiver Devices */}
+      {controllerDevices.length > 0 && (
+        <div className="space-y-4">
+          <div className="flex items-center gap-2">
+            <div className="w-6 h-6 rounded-md bg-purple-500/20 text-purple-400 flex items-center justify-center">
+              <QrCode className="w-3.5 h-3.5" />
+            </div>
+            <h2 className="text-base font-bold text-white">Paired Browser Controllers & Peers</h2>
+            <span className="text-xs text-gray-400">({controllerDevices.length} paired)</span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+            {controllerDevices.map((device) => (
+              <Card key={device.id} className="flex flex-col justify-between border-purple-950/60 hover:border-purple-800 transition-colors bg-[#150f27]/40">
+                <div>
+                  <CardHeader className="flex flex-row items-center justify-between pb-3">
+                    <div className="flex items-center gap-3">
+                      <div className="w-9 h-9 rounded-xl bg-purple-600/15 border border-purple-500/30 text-purple-400 flex items-center justify-center flex-shrink-0">
+                        {device.deviceType === 'LAPTOP' || device.deviceType === 'DESKTOP' ? (
+                          <Laptop className="w-4 h-4" />
+                        ) : (
+                          <Smartphone className="w-4 h-4" />
+                        )}
+                      </div>
+                      <div className="truncate">
+                        <CardTitle className="text-sm truncate text-white">{device.name}</CardTitle>
+                        <span className="text-[10px] text-gray-500 font-mono">ID: {device.id}</span>
+                      </div>
+                    </div>
+                    <Badge variant={device.isOnline ? 'success' : 'danger'} dot size="sm">
+                      {device.isOnline ? 'Online' : 'Offline'}
+                    </Badge>
+                  </CardHeader>
+
+                  <CardContent className="space-y-2 text-xs pt-3">
+                    <div className="flex justify-between py-1 border-b border-gray-800/80">
+                      <span className="text-gray-400">OS / Platform:</span>
+                      <span className="text-gray-200 font-medium">{device.osVersion || 'Web Browser'}</span>
+                    </div>
+                    <div className="flex justify-between py-1 border-b border-gray-800/80">
+                      <span className="text-gray-400">Mode:</span>
+                      <span className="text-purple-300 font-semibold">{device.activeBackend || 'Web Controller'}</span>
+                    </div>
+                    <div className="flex justify-between py-1">
+                      <span className="text-gray-400">Last Seen:</span>
+                      <span className="text-gray-400">
+                        {device.lastSeenAt ? new Date(device.lastSeenAt).toLocaleTimeString() : 'Active'}
+                      </span>
+                    </div>
+                  </CardContent>
+                </div>
+
+                <div className="p-3 border-t border-gray-800/80 bg-[#0B0F19]/40 flex items-center justify-between rounded-b-xl">
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => handleOpenRename(device)}
+                    leftIcon={<Edit2 className="w-3.5 h-3.5" />}
+                  >
+                    Rename
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    className="text-red-400 hover:text-red-300 hover:bg-red-950/40"
+                    onClick={() => setDeviceToDelete(device)}
+                    leftIcon={<Trash2 className="w-3.5 h-3.5" />}
+                  >
+                    Unpair
+                  </Button>
+                </div>
+              </Card>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Bidirectional Pairing Modal */}
       <PairingModal

@@ -3,7 +3,7 @@ import { z } from 'zod';
 import crypto from 'crypto';
 import { DataStore } from '../db/store.js';
 import { hashPassword, comparePassword, generateUserToken } from '../utils/auth.js';
-import { requireUserAuth, AuthenticatedRequest } from '../middleware/authMiddleware.js';
+import { requireSessionOrDeviceAuth, AuthenticatedRequest } from '../middleware/authMiddleware.js';
 
 const uuidv4 = () => crypto.randomUUID();
 
@@ -47,6 +47,7 @@ router.post('/register', async (req: Request, res: Response) => {
     });
 
     const token = generateUserToken({ userId: user.id, email: user.email });
+    await store.flushSync();
     res.status(201).json({
       message: 'User registered successfully',
       token,
@@ -89,7 +90,23 @@ router.post('/login', async (req: Request, res: Response) => {
   }
 });
 
-router.get('/me', requireUserAuth, (req: AuthenticatedRequest, res: Response) => {
+router.get('/me', requireSessionOrDeviceAuth, (req: AuthenticatedRequest, res: Response) => {
+  if (req.device) {
+    const dev = store.findDeviceById(req.device.deviceId);
+    const scopeId = req.workspaceId || req.device.workspaceId || req.device.userId || 'guest';
+    res.json({
+      user: {
+        id: scopeId,
+        email: `device-${req.device.deviceId}@pocketprint.local`,
+        name: dev?.name || 'Paired Device',
+        isGuest: scopeId.startsWith('ws-'),
+      },
+      workspaceId: scopeId,
+      deviceId: req.device.deviceId,
+    });
+    return;
+  }
+
   if (req.isGuest || !req.user?.userId) {
     res.json({
       user: {
@@ -104,10 +121,19 @@ router.get('/me', requireUserAuth, (req: AuthenticatedRequest, res: Response) =>
   }
   const user = store.findUserById(req.user.userId);
   if (!user) {
-    res.status(404).json({ error: 'User not found' });
+    // Allow valid signed JWT user session to survive ephemeral cold starts
+    res.json({
+      user: {
+        id: req.user.userId,
+        email: req.user.email || 'user@pocketprint.io',
+        name: req.user.name || req.user.email?.split('@')[0] || 'PocketPrint User',
+        isGuest: false,
+      },
+      workspaceId: req.workspaceId,
+    });
     return;
   }
-  res.json({ user: { id: user.id, email: user.email, name: user.name, isGuest: false } });
+  res.json({ user: { id: user.id, email: user.email, name: user.name, isGuest: false }, workspaceId: user.id });
 });
 
 // Forgot Password - Generates Reset Token
@@ -161,6 +187,7 @@ router.post('/reset-password', async (req: Request, res: Response) => {
 
     const newHash = await hashPassword(newPassword);
     const updated = store.updateUserPassword(email, newHash);
+    await store.flushSync();
 
     if (!updated) {
       res.status(500).json({ error: 'Failed to update password' });

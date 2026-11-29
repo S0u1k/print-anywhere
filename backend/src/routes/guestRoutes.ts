@@ -56,6 +56,7 @@ router.post('/workspaces', async (req: Request, res: Response) => {
     });
 
     const token = generateGuestToken(workspaceId, workspaceName);
+    await store.flushSync();
 
     res.status(201).json({
       message: 'Guest workspace initialized successfully',
@@ -78,7 +79,7 @@ router.post('/workspaces', async (req: Request, res: Response) => {
  * POST /api/guest/workspaces/recover
  * Restores access to an existing Guest Workspace using its recovery key.
  */
-router.post('/workspaces/recover', (req: Request, res: Response) => {
+router.post('/workspaces/recover', async (req: Request, res: Response) => {
   const { recoveryKey } = req.body;
   if (!recoveryKey || typeof recoveryKey !== 'string') {
     res.status(400).json({ error: 'Recovery key is required' });
@@ -95,6 +96,7 @@ router.post('/workspaces/recover', (req: Request, res: Response) => {
 
   const token = generateGuestToken(workspace.id, workspace.name);
   store.updateGuestWorkspace(workspace.id, { lastActiveAt: Date.now() });
+  await store.flushSync();
 
   res.json({
     message: 'Guest workspace successfully recovered',

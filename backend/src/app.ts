@@ -9,7 +9,8 @@ import printerRoutes from './routes/printerRoutes.js';
 import jobRoutes from './routes/jobRoutes.js';
 import stationRoutes from './routes/stationRoutes.js';
 import orderRoutes from './routes/orderRoutes.js';
-import { initializeFirebaseAdmin } from './services/firebaseAdmin.js';
+import { initializeFirebaseAdmin, isFirebaseConfigured } from './services/firebaseAdmin.js';
+import { store } from './db/store.js';
 
 dotenv.config();
 
@@ -69,7 +70,20 @@ app.get('/api/health', (_req: Request, res: Response) => {
     service: 'PocketPrint Bridge Cloud Relay',
     timestamp: new Date().toISOString(),
     uptimeSeconds: Math.floor(process.uptime()),
+    firebaseConfigured: isFirebaseConfigured(),
+    runtime: process.env.VERCEL ? 'vercel-serverless' : 'node-server',
   });
+});
+
+// Hydrate serverless instance from Firestore before serving API requests
+app.use('/api', async (req, _res, next) => {
+  if (req.path === '/health') return next();
+  try {
+    await store.ensureHydrated();
+  } catch (err: any) {
+    console.warn('[App] Store hydration skipped:', err?.message);
+  }
+  next();
 });
 
 // Mount Routes

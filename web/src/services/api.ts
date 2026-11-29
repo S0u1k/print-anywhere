@@ -1,9 +1,19 @@
 import { Device, Printer, PrintJob, PrintJobEvent, PairingSession, User } from '../types';
-import { apiClient, getApiBaseUrl, ApiError, ApiErrorCode } from './apiClient';
+import { apiClient, getApiBaseUrl, getAuthHeaders, ApiError, ApiErrorCode } from './apiClient';
 
 export { apiClient, getApiBaseUrl, ApiError, type ApiErrorCode };
 
 export const api = {
+  async checkHealth(): Promise<{
+    status: string;
+    service: string;
+    timestamp: string;
+    uptimeSeconds: number;
+    firebaseConfigured?: boolean;
+    runtime?: string;
+  }> {
+    return apiClient.get('/health');
+  },
   // Auth & Guest
   async register(data: { email: string; password: string; name: string }): Promise<{ token: string; user: User }> {
     return apiClient.post('/auth/register', data);
@@ -207,6 +217,39 @@ export const api = {
 
   async retryJob(id: string): Promise<{ message: string; job: PrintJob }> {
     return apiClient.post(`/jobs/${id}/retry`);
+  },
+
+  async updateJobStatus(
+    id: string,
+    status: string,
+    progressPercent: number,
+    message?: string
+  ): Promise<{ message: string; job: PrintJob }> {
+    return apiClient.patch(`/jobs/${id}/status`, { status, progressPercent, message });
+  },
+
+  async fetchJobFileBlob(
+    id: string,
+    download = false
+  ): Promise<{ blob: Blob; mimeType: string }> {
+    const base = getApiBaseUrl();
+    const url = `${base}/jobs/${encodeURIComponent(id)}/file${download ? '?download=1' : ''}`;
+    const headers = getAuthHeaders();
+    headers.delete('Content-Type');
+    const res = await fetch(url, { headers });
+    if (!res.ok) {
+      let msg = `Failed to load document (${res.status})`;
+      try {
+        const json = await res.json();
+        msg = json.error || json.message || msg;
+      } catch {}
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    return {
+      blob,
+      mimeType: res.headers.get('content-type') || blob.type || 'application/octet-stream',
+    };
   },
 
   // ==========================================
