@@ -4,7 +4,7 @@
  * image compression so high-res smartphone photos fit cleanly inside Vercel's 4.5 MB limit.
  */
 
-export const MAX_RELAY_FILE_SIZE_MB = 4.2;
+export const MAX_RELAY_FILE_SIZE_MB = 3.8;
 export const MAX_RELAY_FILE_SIZE_BYTES = Math.floor(MAX_RELAY_FILE_SIZE_MB * 1024 * 1024);
 
 const SUPPORTED_EXTENSIONS = ['.pdf', '.jpg', '.jpeg', '.png', '.webp'];
@@ -44,7 +44,7 @@ export async function prepareFileForUpload(file: File): Promise<{
 }> {
   const originalSize = file.size;
 
-  if (!isImageFile(file) || file.size <= 3.5 * 1024 * 1024 || typeof document === 'undefined') {
+  if (!isImageFile(file) || file.size <= 2.5 * 1024 * 1024 || typeof document === 'undefined') {
     return { file, compressed: false, originalSize };
   }
 

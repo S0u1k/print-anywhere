@@ -131,6 +131,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     if (selectedDestinationId.startsWith('printer:')) {
       const pId = selectedDestinationId.replace('printer:', '');
       formData.append('printerId', pId);
+      const matchedPrinter = printers.find((p) => p.id === pId);
+      if (matchedPrinter?.deviceId) {
+        formData.append('deviceId', matchedPrinter.deviceId);
+      }
     } else {
       const dId = selectedDestinationId.replace('device:', '');
       formData.append('deviceId', dId);
@@ -148,7 +152,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       setQuickFile(null);
       onRefresh();
     } catch (err: any) {
-      toast.error(err.message || 'Failed to dispatch job', 'Upload Error');
+      toast.error(err.userFriendlyMessage || err.message || 'Failed to dispatch job', 'Upload Error');
     } finally {
       setIsUploading(false);
     }

@@ -237,6 +237,10 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
     if (selectedDestinationId.startsWith('printer:')) {
       const pId = selectedDestinationId.replace('printer:', '');
       formData.append('printerId', pId);
+      const matchedPrinter = printers.find((p) => p.id === pId);
+      if (matchedPrinter?.deviceId) {
+        formData.append('deviceId', matchedPrinter.deviceId);
+      }
     } else {
       const dId = selectedDestinationId.replace('device:', '');
       formData.append('deviceId', dId);
@@ -259,7 +263,7 @@ export const PrintDocumentsPage: React.FC<PrintDocumentsPageProps> = ({
       onJobCreated();
       onNavigateToQueue();
     } catch (err: any) {
-      toast.error(err.message || 'Failed to dispatch print job', 'Transmission Error');
+      toast.error(err.userFriendlyMessage || err.message || 'Failed to dispatch print job', 'Transmission Error');
     } finally {
       setLoading(false);
     }

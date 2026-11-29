@@ -239,3 +239,97 @@ export async function syncFetchPairingSessionById(sessionId: string): Promise<Pa
 
   return null;
 }
+
+export interface ScopeSnapshot {
+  scopeId: string;
+  devices: any[];
+  printers: any[];
+  jobs: any[];
+  updatedAt: number;
+}
+
+const SCOPE_SECRET = process.env.JWT_SECRET || 'pocketprint-dev-secret-key-32chars-minimum-len';
+
+function deriveScopeKey(scopeId: string): Buffer {
+  return crypto.createHash('sha256').update(`POCKETPRINT_SCOPE:${SCOPE_SECRET}:${scopeId}`).digest();
+}
+
+function deriveScopeTopic(scopeId: string): string {
+  const hash = crypto.createHash('sha256').update(`pp-scope-v1:${SCOPE_SECRET}:${scopeId}`).digest('hex');
+  return `pp-ws-${hash.substring(0, 32)}`;
+}
+
+export async function syncPublishScopeSnapshot(snapshot: ScopeSnapshot): Promise<void> {
+  if (!snapshot.scopeId || process.env.NODE_ENV === 'test' || !process.env.VERCEL) return;
+  try {
+    const payload = JSON.stringify({
+      scopeId: snapshot.scopeId,
+      devices: snapshot.devices.slice(0, 12),
+      printers: snapshot.printers.slice(0, 12),
+      jobs: snapshot.jobs.slice(0, 10),
+      updatedAt: snapshot.updatedAt,
+    });
+    if (Buffer.byteLength(payload, 'utf8') > 3800) {
+      // Trim job list if metadata grows near relay limit
+      const compact = JSON.stringify({
+        scopeId: snapshot.scopeId,
+        devices: snapshot.devices.slice(0, 8),
+        printers: snapshot.printers.slice(0, 8),
+        jobs: [],
+        updatedAt: snapshot.updatedAt,
+      });
+      await publishEncryptedScope(snapshot.scopeId, compact);
+      return;
+    }
+    await publishEncryptedScope(snapshot.scopeId, payload);
+  } catch (err: any) {
+    console.warn('[ScopeSync] Publish warning:', err.message);
+  }
+}
+
+async function publishEncryptedScope(scopeId: string, plainJson: string): Promise<void> {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', deriveScopeKey(scopeId), iv);
+  let enc = cipher.update(plainJson, 'utf8', 'hex');
+  enc += cipher.final('hex');
+  const tag = cipher.getAuthTag().toString('hex');
+  const body = JSON.stringify({ iv: iv.toString('hex'), tag, data: enc, updatedAt: Date.now() });
+  const topic = deriveScopeTopic(scopeId);
+  await fetch(`${SYNC_RELAY_BASE}/${topic}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain', 'Title': 'Workspace Sync' },
+    body,
+    signal: AbortSignal.timeout(3000),
+  });
+}
+
+export async function syncFetchScopeSnapshot(scopeId: string): Promise<ScopeSnapshot | null> {
+  if (!scopeId || process.env.NODE_ENV === 'test' || !process.env.VERCEL) return null;
+  try {
+    const topic = deriveScopeTopic(scopeId);
+    const res = await fetch(`${SYNC_RELAY_BASE}/${topic}/raw?poll=1`, {
+      headers: { 'User-Agent': 'PocketPrint-Relay-Sync/1.0' },
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) return null;
+    const raw = await res.text();
+    const lines = raw.trim().split('\n').filter(Boolean);
+    const key = deriveScopeKey(scopeId);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const { iv, tag, data } = JSON.parse(lines[i]);
+        const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(iv, 'hex'));
+        decipher.setAuthTag(Buffer.from(tag, 'hex'));
+        let dec = decipher.update(data, 'hex', 'utf8');
+        dec += decipher.final('utf8');
+        const parsed = JSON.parse(dec) as ScopeSnapshot;
+        if (parsed && parsed.scopeId === scopeId) {
+          return parsed;
+        }
+      } catch {}
+    }
+  } catch (err: any) {
+    console.warn('[ScopeSync] Fetch warning:', err.message);
+  }
+  return null;
+}

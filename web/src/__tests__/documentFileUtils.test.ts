@@ -25,6 +25,6 @@ describe('Document & Photo File Validation Utilities', () => {
 
   it('enforces Vercel Cloud Relay safe size ceiling under 4.5 MB', () => {
     expect(MAX_RELAY_FILE_SIZE_BYTES).toBeLessThanOrEqual(4.5 * 1024 * 1024);
-    expect(MAX_RELAY_FILE_SIZE_BYTES).toBeGreaterThan(4 * 1024 * 1024);
+    expect(MAX_RELAY_FILE_SIZE_BYTES).toBeGreaterThan(3 * 1024 * 1024);
   });
 });

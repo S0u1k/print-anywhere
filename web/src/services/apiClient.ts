@@ -178,6 +178,11 @@ export async function apiRequest<T = any>(
           errorCode = 'HTTP_404';
           userFriendlyMessage = serverMessage || 'The requested resource was not found on the server.';
           break;
+        case 413:
+          errorCode = 'HTTP_400';
+          userFriendlyMessage =
+            serverMessage || 'File exceeds the 4.5 MB Cloud Relay limit. Please compress your PDF or select a smaller image.';
+          break;
         case 429:
           errorCode = 'HTTP_429';
           userFriendlyMessage = serverMessage || 'Too many requests. Please slow down and try again.';

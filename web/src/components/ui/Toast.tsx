@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useCallback } from 'react';
+import React, { createContext, useContext, useState, useCallback, useMemo } from 'react';
 import { CheckCircle2, AlertCircle, AlertTriangle, Info, X } from 'lucide-react';
 
 export type ToastType = 'success' | 'error' | 'warning' | 'info';
@@ -12,7 +12,6 @@ export interface ToastMessage {
 }
 
 interface ToastContextType {
-  toasts: ToastMessage[];
   addToast: (message: string, type?: ToastType, title?: string, duration?: number) => void;
   removeToast: (id: string) => void;
   success: (message: string, title?: string) => void;
@@ -60,8 +59,13 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const info = useCallback((msg: string, title?: string) => addToast(msg, 'info', title), [addToast]);
   const warning = useCallback((msg: string, title?: string) => addToast(msg, 'warning', title), [addToast]);
 
+  const contextValue = useMemo(
+    () => ({ addToast, removeToast, success, error, info, warning }),
+    [addToast, removeToast, success, error, info, warning]
+  );
+
   return (
-    <ToastContext.Provider value={{ toasts, addToast, removeToast, success, error, info, warning }}>
+    <ToastContext.Provider value={contextValue}>
       {children}
       {/* Floating Toast Viewport */}
       <div className="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none">

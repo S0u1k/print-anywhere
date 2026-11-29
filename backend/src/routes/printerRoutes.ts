@@ -9,8 +9,9 @@ const router = Router();
 const store = DataStore.getInstance();
 
 // GET /api/printers — List all printers across session's paired gateways (account or guest workspace)
-router.get('/', requireSessionAuth, (req: AuthenticatedRequest, res: Response) => {
+router.get('/', requireSessionAuth, async (req: AuthenticatedRequest, res: Response) => {
   const scopeId = req.workspaceId!;
+  await store.ensureScopeSynced(scopeId);
   const printers = store.findPrintersByScope(scopeId);
   res.json({ printers });
 });

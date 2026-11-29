@@ -172,6 +172,11 @@ export const api = {
     return apiClient.post(`/pairing/sessions/${sessionId}/cancel`);
   },
 
+  // Unified Workspace Telemetry
+  async getWorkspaceState(): Promise<{ devices: Device[]; printers: Printer[]; jobs: PrintJob[] }> {
+    return apiClient.get('/workspace/state');
+  },
+
   // Devices
   async getDevices(): Promise<{ devices: Device[] }> {
     return apiClient.get('/devices');

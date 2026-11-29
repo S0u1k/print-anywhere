@@ -140,12 +140,17 @@ const handleUpload = async (req: AuthenticatedRequest, res: Response): Promise<v
     }
 
     const scopeId = req.workspaceId!;
+    await store.ensureScopeSynced(scopeId, true);
+
     let { deviceId, printerId, copies, pageRange, paperSize, orientation, colorMode, dpi } = req.body;
     let targetPrinter = null;
     if (printerId) {
       targetPrinter = store.findPrinterById(printerId);
       if (targetPrinter) {
-        deviceId = targetPrinter.deviceId;
+        deviceId = deviceId || targetPrinter.deviceId;
+      } else if (!deviceId && printerId.startsWith('prn-')) {
+        // Fallback: printerId maps deterministically from deviceId as `prn-${deviceId}`
+        deviceId = printerId.slice(4);
       }
     }
 
@@ -155,8 +160,30 @@ const handleUpload = async (req: AuthenticatedRequest, res: Response): Promise<v
       return;
     }
 
-    // Verify session owns target device
-    const device = store.findDeviceById(deviceId);
+    // Verify session owns target device (with authenticated scope fallback)
+    let device = store.findDeviceById(deviceId);
+    if (!device && (req.device?.workspaceId === scopeId || req.user?.workspaceId === scopeId || req.user?.userId === scopeId)) {
+      // If container restarted in hybrid mode while user holds a valid signed JWT for this scope,
+      // preserve device continuity smoothly rather than failing with 403.
+      device = store.upsertDevice({
+        id: deviceId,
+        workspaceId: scopeId.startsWith('ws-') ? scopeId : undefined,
+        userId: !scopeId.startsWith('ws-') ? scopeId : undefined,
+        name: targetPrinter?.name || 'Paired Device',
+        gatewayType: targetPrinter?.gatewayType,
+        isOnline: true,
+        isPrinterConnected: !!targetPrinter,
+        printerModel: targetPrinter?.model || null,
+        printerVid: null,
+        printerPid: null,
+        activeBackend: 'Cloud Relay',
+        batteryPercent: 100,
+        lastSeenAt: Date.now(),
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+    }
+
     if (!device || (device.userId !== scopeId && device.workspaceId !== scopeId)) {
       try { fs.unlinkSync(req.file.path); } catch {}
       res.status(403).json({ error: 'Device not found or not accessible in current workspace' });
@@ -246,6 +273,7 @@ const handleUpload = async (req: AuthenticatedRequest, res: Response): Promise<v
       store.updatePrintJobStatus(job.id, 'DISPATCHED', 10, `Dispatched to ${gwLabel}`);
     }
 
+    store.publishScopeSnapshot(scopeId);
     await store.flushSync();
 
     // Also dispatch to Firebase Realtime Database Gateway Inbox (if RTDB configured)
@@ -274,8 +302,9 @@ router.post('/upload', requireSessionOrDeviceAuth, uploadSingleDocument, handleU
 router.post('/', requireSessionOrDeviceAuth, uploadSingleDocument, handleUpload);
 
 // List jobs for current session (account or guest workspace) or paired gateway device
-router.get('/', requireSessionOrDeviceAuth, (req: AuthenticatedRequest, res: Response) => {
+router.get('/', requireSessionOrDeviceAuth, async (req: AuthenticatedRequest, res: Response) => {
   const scopeId = req.workspaceId;
+  await store.ensureScopeSynced(scopeId);
   let jobs = scopeId ? store.findPrintJobsByScope(scopeId) : [];
   if (req.device?.deviceId) {
     const deviceJobs = store.findPrintJobsByDeviceId(req.device.deviceId);
@@ -351,6 +380,7 @@ router.post('/:id/cancel', requireSessionOrDeviceAuth, async (req: Authenticated
   }
 
   store.updatePrintJobStatus(job.id, 'CANCELLED', job.progressPercent, 'Cancelled by user');
+  store.publishScopeSnapshot(scopeId);
   await store.flushSync();
   dispatchCancelToDevice(job.deviceId, job.id);
 
@@ -375,6 +405,7 @@ router.post('/:id/retry', requireSessionOrDeviceAuth, async (req: AuthenticatedR
     dispatchJobToDevice(updated);
     store.updatePrintJobStatus(job.id, 'DISPATCHED', 10, 'Dispatched to gateway');
   }
+  store.publishScopeSnapshot(scopeId);
   await store.flushSync();
 
   res.json({ message: 'Job re-queued', job: updated });
@@ -403,6 +434,7 @@ const handleStatusUpdate = async (req: AuthenticatedRequest, res: Response) => {
     typeof progressPercent === 'number' ? progressPercent : job.progressPercent,
     message || ''
   );
+  store.publishScopeSnapshot(scopeId);
   await store.flushSync();
 
   res.json({ message: 'Job status updated successfully', job: updated });

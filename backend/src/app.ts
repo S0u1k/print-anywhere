@@ -10,6 +10,7 @@ import jobRoutes from './routes/jobRoutes.js';
 import stationRoutes from './routes/stationRoutes.js';
 import orderRoutes from './routes/orderRoutes.js';
 import { initializeFirebaseAdmin, isFirebaseConfigured } from './services/firebaseAdmin.js';
+import { requireSessionOrDeviceAuth, AuthenticatedRequest } from './middleware/authMiddleware.js';
 import { store } from './db/store.js';
 
 dotenv.config();
@@ -18,6 +19,7 @@ dotenv.config();
 initializeFirebaseAdmin();
 
 export const app = express();
+app.set('etag', false);
 
 const corsOptions: cors.CorsOptions = {
   origin: (origin, callback) => {
@@ -76,7 +78,8 @@ app.get('/api/health', (_req: Request, res: Response) => {
 });
 
 // Hydrate serverless instance from Firestore before serving API requests
-app.use('/api', async (req, _res, next) => {
+app.use('/api', async (req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   if (req.path === '/health') return next();
   try {
     await store.ensureHydrated();
@@ -84,6 +87,23 @@ app.use('/api', async (req, _res, next) => {
     console.warn('[App] Store hydration skipped:', err?.message);
   }
   next();
+});
+
+// Unified Workspace State endpoint (reduces concurrent serverless container splits)
+app.get('/api/workspace/state', requireSessionOrDeviceAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const scopeId = req.workspaceId!;
+  await store.ensureScopeSynced(scopeId);
+  const devices = store.findDevicesByScope(scopeId);
+  const printers = store.findPrintersByScope(scopeId);
+  let jobs = store.findPrintJobsByScope(scopeId);
+  if (req.device?.deviceId) {
+    const deviceJobs = store.findPrintJobsByDeviceId(req.device.deviceId);
+    const jobMap = new Map();
+    jobs.forEach((j) => jobMap.set(j.id, j));
+    deviceJobs.forEach((j) => jobMap.set(j.id, j));
+    jobs = Array.from(jobMap.values()).sort((a, b) => b.createdAt - a.createdAt);
+  }
+  res.json({ devices, printers, jobs });
 });
 
 // Mount Routes

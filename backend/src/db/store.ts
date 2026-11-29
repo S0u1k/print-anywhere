@@ -21,6 +21,8 @@ import {
   syncPublishPairingSession,
   syncFetchPairingSessionByCode,
   syncFetchPairingSessionById,
+  syncPublishScopeSnapshot,
+  syncFetchScopeSnapshot,
 } from '../utils/pairingSync.js';
 import { isFirebaseConfigured } from '../services/firebaseAdmin.js';
 import {
@@ -176,6 +178,57 @@ export class DataStore {
     })();
 
     return this.hydrationPromise;
+  }
+
+  private lastScopeSyncAt = new Map<string, number>();
+
+  public async ensureScopeSynced(scopeId?: string, force = false): Promise<void> {
+    if (!scopeId || isFirebaseConfigured() || process.env.NODE_ENV === 'test' || !process.env.VERCEL) {
+      return;
+    }
+    const now = Date.now();
+    const last = this.lastScopeSyncAt.get(scopeId) || 0;
+    if (!force && now - last < 2000) return;
+
+    this.lastScopeSyncAt.set(scopeId, now);
+    const snap = await syncFetchScopeSnapshot(scopeId);
+    if (!snap) return;
+
+    let changed = false;
+    if (Array.isArray(snap.devices) && snap.devices.length > 0) {
+      this.data.devices = this.mergeCollectionById(this.data.devices, snap.devices);
+      changed = true;
+    }
+    if (Array.isArray(snap.printers) && snap.printers.length > 0) {
+      this.data.printers = this.mergeCollectionById(this.data.printers, snap.printers);
+      changed = true;
+    }
+    if (Array.isArray(snap.jobs) && snap.jobs.length > 0) {
+      this.data.printJobs = this.mergeCollectionById(this.data.printJobs, snap.jobs);
+      changed = true;
+    }
+    if (changed) {
+      this.persist();
+    }
+  }
+
+  public publishScopeSnapshot(scopeId?: string): void {
+    if (!scopeId || isFirebaseConfigured() || process.env.NODE_ENV === 'test' || !process.env.VERCEL) {
+      return;
+    }
+    this.lastScopeSyncAt.set(scopeId, Date.now());
+    const devices = this.findDevicesByScope(scopeId);
+    const printers = this.findPrintersByScope(scopeId);
+    const jobs = this.findPrintJobsByScope(scopeId);
+    this.queueSync(
+      syncPublishScopeSnapshot({
+        scopeId,
+        devices,
+        printers,
+        jobs,
+        updatedAt: Date.now(),
+      })
+    );
   }
 
   public async saveFileBuffer(

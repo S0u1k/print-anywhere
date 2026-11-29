@@ -12,8 +12,9 @@ const router = Router();
 const store = DataStore.getInstance();
 
 // List devices for current session scope (account or guest workspace)
-router.get('/', requireSessionAuth, (req: AuthenticatedRequest, res: Response) => {
+router.get('/', requireSessionAuth, async (req: AuthenticatedRequest, res: Response) => {
   const scopeId = req.workspaceId!;
+  await store.ensureScopeSynced(scopeId);
   const devices = store.findDevicesByScope(scopeId);
   res.json({ devices });
 });

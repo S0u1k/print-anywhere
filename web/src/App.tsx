@@ -68,6 +68,7 @@ function AuthenticatedApp() {
   const [jobs, setJobs] = useState<PrintJob[]>([]);
   const [, setLoading] = useState<boolean>(true);
   const seenJobIdsRef = useRef<Set<string> | null>(null);
+  const isFetchingRef = useRef<boolean>(false);
 
   // Active device fallback
   const activeDevice = devices.find((d) => d.isOnline) || (devices.length > 0 ? devices[0] : null);
@@ -77,21 +78,19 @@ function AuthenticatedApp() {
   ).length;
 
   const fetchData = useCallback(async () => {
+    if (isFetchingRef.current) return;
+    isFetchingRef.current = true;
     try {
-      const [devRes, prnRes, jobRes] = await Promise.all([
-        api.getDevices().catch(() => ({ devices: [] })),
-        api.getPrinters().catch(() => ({ printers: [] })),
-        api.getJobs().catch(() => ({ jobs: [] })),
-      ]);
-      setDevices(devRes.devices);
-      setPrinters(prnRes.printers);
-      setJobs(jobRes.jobs);
+      const state = await api.getWorkspaceState();
+      setDevices(state.devices || []);
+      setPrinters(state.printers || []);
+      setJobs(state.jobs || []);
 
       // Alert when a new file/print job arrives for this paired device
       if (seenJobIdsRef.current === null) {
-        seenJobIdsRef.current = new Set(jobRes.jobs.map((j) => j.id));
+        seenJobIdsRef.current = new Set((state.jobs || []).map((j) => j.id));
       } else {
-        for (const job of jobRes.jobs) {
+        for (const job of state.jobs || []) {
           if (!seenJobIdsRef.current.has(job.id)) {
             seenJobIdsRef.current.add(job.id);
             const isForMe = myDeviceId && job.deviceId === myDeviceId;
@@ -107,6 +106,7 @@ function AuthenticatedApp() {
     } catch (err) {
       console.error('Failed to load application telemetry:', err);
     } finally {
+      isFetchingRef.current = false;
       setLoading(false);
     }
   }, [myDeviceId, toast]);
@@ -117,7 +117,7 @@ function AuthenticatedApp() {
 
   useEffect(() => {
     fetchData();
-    const interval = setInterval(fetchData, 3500);
+    const interval = setInterval(fetchData, 4500);
     const onFocusOrVisible = () => {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
         fetchData();

@@ -457,6 +457,7 @@ router.post('/sessions/:id/approve', async (req: Request, res: Response) => {
     claimerToken,
     workspaceId: scopeId,
   });
+  store.publishScopeSnapshot(scopeId);
   await store.flushSync();
 
   broadcastToPairingSession(sessionId, 'pairing:completed', {
